@@ -1,15 +1,13 @@
 // HTTP server module — only compiled with the `http` feature.
 
-mod aether;
+pub mod a2a;
 pub(crate) mod auth;
 mod config;
-mod envelope;
 pub(crate) mod openapi;
 mod routes;
 mod session_routes;
 
 use crate::Agent;
-use aether::{aether_invoke, aether_resume};
 use agentverse_guardrails::RateLimiter;
 use axum::{
     middleware,
@@ -24,7 +22,7 @@ use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 use tracing::info;
 
-fn build_router(agent: Arc<Agent>) -> Router {
+pub fn build_router(agent: Arc<Agent>) -> Router {
     if !api_key_configured(std::env::var("API_KEY")) {
         tracing::warn!(
             "API_KEY env var is not set — HTTP sidecar is unauthenticated. \
@@ -48,24 +46,24 @@ fn build_router(agent: Arc<Agent>) -> Router {
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/invoke", post(invoke))
-        .route("/aether/invoke", post(aether_invoke))
-        .route("/aether/resume", post(aether_resume))
         .nest("/sessions", v1_session_router)
         .with_state(Arc::clone(&agent));
 
-    Router::new()
+    let mut router = Router::new()
         .nest("/v1", v1_router)
-        // Backward-compat aliases (no version prefix)
+        // Native HTTP aliases remain available without a version prefix.
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/invoke", post(invoke))
-        .route("/aether/invoke", post(aether_invoke))
-        .route("/aether/resume", post(aether_resume))
         .route("/openapi.json", get(openapi_json))
+        .with_state(Arc::clone(&agent));
+    if let Some(service) = agent.a2a.clone() {
+        router = router.merge(a2a::rpc_router(agent, service));
+    }
+    router
         .layer(Extension(rate_limiter))
         .layer(CorsLayer::permissive())
         .layer(middleware::from_fn(auth::auth_middleware))
-        .with_state(agent)
 }
 
 /// An API key counts as configured only when present and non-empty after

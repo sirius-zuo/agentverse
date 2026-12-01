@@ -3,6 +3,20 @@ use agentverse::memory::Message;
 use agentverse_session::{Session, SessionId};
 
 impl Agent {
+    #[cfg(feature = "http")]
+    pub(crate) async fn active_skill_id(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<String>, AgentError> {
+        self.sessions
+            .get_skill_context(session_id)
+            .await?
+            .map(|context| serde_json::from_str::<agentverse_skill::SkillContext>(&context))
+            .transpose()
+            .map(|context| context.map(|context| context.skill_id))
+            .map_err(AgentError::from)
+    }
+
     pub async fn create_session(&self, user_id: &str) -> Result<SessionId, AgentError> {
         Ok(self.sessions.create_session(user_id).await?)
     }
@@ -14,17 +28,6 @@ impl Agent {
     ) -> Result<Option<Session>, AgentError> {
         self.sessions.assert_owner(user_id, session_id).await?;
         Ok(self.sessions.get_session(session_id).await?)
-    }
-
-    /// Resolve a session's owner without an ownership assertion. The aether
-    /// resume endpoint receives no user_id in `ResumeRequest`, so it looks the
-    /// owner up from persisted state rather than trusting the request.
-    pub async fn session_owner(&self, session_id: SessionId) -> Result<Option<String>, AgentError> {
-        Ok(self
-            .sessions
-            .get_session(session_id)
-            .await?
-            .map(|s| s.user_id))
     }
 
     pub async fn end_session(

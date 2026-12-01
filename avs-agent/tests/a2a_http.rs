@@ -1,0 +1,676 @@
+use agentverse::{Config, LlmRunner, PromptRegistry, RunStrategy, StrategyOutcome};
+use agentverse_agent::{A2aConfig, A2aOutputValidator, A2aSkill, Agent};
+use agentverse_hitl::InterruptKind;
+use agentverse_memory::a2a_task::SqliteA2aTaskStore;
+use agentverse_session::SqliteSessionMemory;
+use agentverse_skill::{SkillConfig, SkillMode};
+use agentverse_tools::ToolRegistry;
+use async_trait::async_trait;
+use axum::{body::Body, http::Request};
+use serde_json::{json, Value};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tower::ServiceExt;
+
+struct Deterministic;
+#[async_trait]
+impl RunStrategy for Deterministic {
+    async fn run(
+        &self,
+        messages: Vec<agentverse::memory::Message>,
+    ) -> Result<StrategyOutcome, agentverse::AgentError> {
+        let text = messages
+            .last()
+            .map(|m| {
+                format!(
+                    "reply: {}",
+                    m.content
+                        .iter()
+                        .map(|b| format!("{b:?}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            })
+            .unwrap_or_default();
+        Ok(StrategyOutcome::Done(text))
+    }
+}
+
+struct InterruptOnce {
+    calls: AtomicUsize,
+    kind: InterruptKind,
+}
+#[async_trait]
+impl RunStrategy for InterruptOnce {
+    async fn run(
+        &self,
+        messages: Vec<agentverse::memory::Message>,
+    ) -> Result<StrategyOutcome, agentverse::AgentError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let approval_id = uuid::Uuid::new_v4();
+            Ok(StrategyOutcome::Interrupted(
+                agentverse::hitl::HitlInterrupt {
+                    approval_id,
+                    kind_json: serde_json::to_string(&self.kind).unwrap(),
+                    history: messages,
+                    pending_calls: vec![],
+                    active_tool_names: vec![],
+                },
+            ))
+        } else {
+            Ok(StrategyOutcome::Done("resumed after approval".into()))
+        }
+    }
+}
+
+fn tool_gate_strategy() -> Arc<dyn RunStrategy> {
+    Arc::new(InterruptOnce {
+        calls: AtomicUsize::new(0),
+        kind: InterruptKind::ToolApproval {
+            tool_name: "demo_tool".into(),
+            args: json!({"path":"report.txt"}),
+        },
+    })
+}
+
+fn checkpoint_gate_strategy() -> Arc<dyn RunStrategy> {
+    Arc::new(InterruptOnce {
+        calls: AtomicUsize::new(0),
+        kind: InterruptKind::SkillCheckpoint {
+            checkpoint_name: "before_publish".into(),
+            payload: json!({"recordId":"rec-7","approved":true}),
+        },
+    })
+}
+
+async fn app() -> axum::Router {
+    app_with(
+        "sqlite::memory:",
+        "sqlite::memory:",
+        Arc::new(Deterministic),
+        None,
+    )
+    .await
+}
+
+async fn app_with(
+    tasks_url: &str,
+    sessions_url: &str,
+    strategy: Arc<dyn RunStrategy>,
+    decision_ttl_seconds: Option<u64>,
+) -> axum::Router {
+    let runner = Arc::new(
+        LlmRunner::from_config(Config {
+            provider: agentverse::ProviderConfig::openai(
+                "test",
+                "test",
+                Some("http://127.0.0.1:1/v1".into()),
+            ),
+            max_messages: 10,
+            tools: vec![],
+            prompts_dir: None,
+            system_prompt: None,
+        })
+        .unwrap(),
+    );
+    let tools = ToolRegistry::new();
+    let prompts = Arc::new(PromptRegistry::new());
+    let sessions = Arc::new(SqliteSessionMemory::new(sessions_url).await.unwrap());
+    let tasks = Arc::new(SqliteA2aTaskStore::new(tasks_url).await.unwrap());
+    let config = A2aConfig {
+        name: "Test agent".into(),
+        description: "deterministic test agent".into(),
+        version: "1.0.0".into(),
+        endpoint: "http://localhost/a2a".into(),
+        public_skills: vec![A2aSkill {
+            id: "echo".into(),
+            name: "Echo".into(),
+            description: "Echoes input".into(),
+            tags: vec!["test".into()],
+            input_modes: vec![],
+            output_modes: vec![],
+        }],
+        default_input_modes: vec!["text/plain".into(), "application/json".into()],
+        default_output_modes: vec!["text/plain".into(), "application/json".into()],
+        principal: "deployment".into(),
+        output_validator: None,
+        decision_ttl_seconds,
+    };
+    let agent = Agent::builder(runner, tools, prompts, sessions, strategy)
+        .with_a2a(config, tasks)
+        .build();
+    agentverse_agent::http::build_router(agent)
+}
+
+async fn app_with_phase_gated_skills(skill_dir: &std::path::Path) -> axum::Router {
+    let runner = Arc::new(
+        LlmRunner::from_config(Config {
+            provider: agentverse::ProviderConfig::openai(
+                "test",
+                "test",
+                Some("http://127.0.0.1:1/v1".into()),
+            ),
+            max_messages: 10,
+            tools: vec![],
+            prompts_dir: None,
+            system_prompt: None,
+        })
+        .unwrap(),
+    );
+    let tools = ToolRegistry::new();
+    let prompts = Arc::new(PromptRegistry::new());
+    let sessions = Arc::new(SqliteSessionMemory::new("sqlite::memory:").await.unwrap());
+    let tasks = Arc::new(SqliteA2aTaskStore::new("sqlite::memory:").await.unwrap());
+    let strategy = Arc::new(PhaseTransitionStrategy) as Arc<dyn RunStrategy>;
+    let skills = SkillConfig::load(skill_dir, SkillMode::Open).unwrap();
+    let config = A2aConfig {
+        name: "Phase gate agent".into(),
+        description: "phase gate test".into(),
+        version: "1.0.0".into(),
+        endpoint: "http://localhost/a2a".into(),
+        public_skills: vec![],
+        default_input_modes: vec!["text/plain".into()],
+        default_output_modes: vec!["text/plain".into()],
+        principal: "deployment".into(),
+        output_validator: None,
+        decision_ttl_seconds: None,
+    };
+    let agent = Agent::builder(runner, tools, prompts, sessions, strategy)
+        .with_skills(skills)
+        .with_a2a(config, tasks)
+        .build();
+    agentverse_agent::http::build_router(agent)
+}
+
+struct PhaseTransitionStrategy;
+#[async_trait]
+impl RunStrategy for PhaseTransitionStrategy {
+    async fn run(
+        &self,
+        _messages: Vec<agentverse::memory::Message>,
+    ) -> Result<StrategyOutcome, agentverse::AgentError> {
+        Ok(StrategyOutcome::Done(
+            "Extracted data.\n\nNEXT_SKILL: skill-b\nSUMMARY: Found the required records.".into(),
+        ))
+    }
+}
+
+struct JsonOutputStrategy;
+#[async_trait]
+impl RunStrategy for JsonOutputStrategy {
+    async fn run(
+        &self,
+        _messages: Vec<agentverse::memory::Message>,
+    ) -> Result<StrategyOutcome, agentverse::AgentError> {
+        Ok(StrategyOutcome::Done(r#"{"answer":"structured"}"#.into()))
+    }
+}
+
+async fn app_with_structured_output() -> axum::Router {
+    let runner = Arc::new(
+        LlmRunner::from_config(Config {
+            provider: agentverse::ProviderConfig::openai(
+                "test",
+                "test",
+                Some("http://127.0.0.1:1/v1".into()),
+            ),
+            max_messages: 10,
+            tools: vec![],
+            prompts_dir: None,
+            system_prompt: None,
+        })
+        .unwrap(),
+    );
+    let tools = ToolRegistry::new();
+    let prompts = Arc::new(PromptRegistry::new());
+    let sessions = Arc::new(SqliteSessionMemory::new("sqlite::memory:").await.unwrap());
+    let tasks = Arc::new(SqliteA2aTaskStore::new("sqlite::memory:").await.unwrap());
+    let config = A2aConfig {
+        name: "Structured agent".into(),
+        description: "structured output test".into(),
+        version: "1.0.0".into(),
+        endpoint: "http://localhost/a2a".into(),
+        public_skills: vec![],
+        default_input_modes: vec!["text/plain".into()],
+        default_output_modes: vec!["application/json".into()],
+        principal: "deployment".into(),
+        decision_ttl_seconds: None,
+        output_validator: Some(A2aOutputValidator {
+            media_type: "application/json".into(),
+            validate: Arc::new(|value| {
+                if value.get("answer").and_then(Value::as_str) == Some("structured") {
+                    Ok(())
+                } else {
+                    Err("answer must be structured".into())
+                }
+            }),
+        }),
+    };
+    let agent = Agent::builder(
+        runner,
+        tools,
+        prompts,
+        sessions,
+        Arc::new(JsonOutputStrategy),
+    )
+    .with_a2a(config, tasks)
+    .build();
+    agentverse_agent::http::build_router(agent)
+}
+
+async fn call(
+    app: axum::Router,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    version: Option<&str>,
+) -> (axum::http::StatusCode, Value) {
+    let mut req = Request::builder().method(method).uri(path);
+    if let Some(v) = version {
+        req = req.header("A2A-Version", v);
+    }
+    let req = if let Some(body) = body {
+        req = req.header("content-type", "application/json");
+        req.body(Body::from(body.to_string())).unwrap()
+    } else {
+        req.body(Body::empty()).unwrap()
+    };
+    let res = app.oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1_000_000)
+        .await
+        .unwrap();
+    (
+        status,
+        if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        },
+    )
+}
+
+fn rpc(id: i32, method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+}
+
+#[tokio::test]
+async fn card_and_sync_send_use_a2a_10_json_rpc() {
+    let app = app().await;
+    let (status, card) = call(
+        app.clone(),
+        "GET",
+        "/.well-known/agent-card.json",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(card["name"], "Test agent");
+    assert_eq!(card["supportedInterfaces"][0]["protocolBinding"], "JSONRPC");
+    assert_eq!(card["supportedInterfaces"][0]["protocolVersion"], "1.0");
+    let request = rpc(
+        1,
+        "SendMessage",
+        json!({"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"returnImmediately":false}}),
+    );
+    let (status, response) = call(app, "POST", "/a2a", Some(request), Some("1.0")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert!(response["result"]["task"].is_object(), "{response}");
+    assert_eq!(
+        response["result"]["task"]["status"]["state"],
+        "TASK_STATE_COMPLETED"
+    );
+    assert!(
+        response["result"]["task"]["artifacts"][0]["parts"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("hello")
+    );
+}
+
+#[tokio::test]
+async fn application_validated_json_output_uses_a2a_data_part() {
+    let app = app_with_structured_output().await;
+    let (_,response)=call(app,"POST","/a2a",Some(rpc(50,"SendMessage",json!({"message":{"messageId":"structured","role":"ROLE_USER","parts":[{"text":"return structured data"}]}}))),Some("1.0")).await;
+    assert_eq!(
+        response["result"]["task"]["status"]["state"],
+        "TASK_STATE_COMPLETED"
+    );
+    assert_eq!(
+        response["result"]["task"]["artifacts"][0]["parts"][0]["data"],
+        json!({"answer":"structured"})
+    );
+    assert_eq!(
+        response["result"]["task"]["artifacts"][0]["parts"][0]["mediaType"],
+        "application/json"
+    );
+}
+
+#[tokio::test]
+async fn early_return_can_be_polled_and_task_lists_are_scoped() {
+    let app = app().await;
+    let request = rpc(
+        2,
+        "SendMessage",
+        json!({"message":{"messageId":"m2","role":"ROLE_USER","parts":[{"text":"hello"}]},"configuration":{"returnImmediately":true}}),
+    );
+    let (_, response) = call(app.clone(), "POST", "/a2a", Some(request), Some("1.0")).await;
+    let task = response["result"]["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut response = Value::Null;
+    for i in 0..100 {
+        let (status, current) = call(
+            app.clone(),
+            "POST",
+            "/a2a",
+            Some(rpc(3, "GetTask", json!({"id":task}))),
+            Some("1.0"),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        response = current;
+        if response["result"]["status"]["state"] == "TASK_STATE_COMPLETED" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert!(i < 99, "early return did not settle: {response}");
+    }
+    assert_eq!(
+        response["result"]["status"]["state"],
+        "TASK_STATE_COMPLETED"
+    );
+    let (_, listed) = call(
+        app,
+        "POST",
+        "/a2a",
+        Some(rpc(4, "ListTasks", json!({}))),
+        Some("1.0"),
+    )
+    .await;
+    assert_eq!(listed["result"]["tasks"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn protocol_errors_duplicate_receipts_and_unknown_task_ownership() {
+    let app = app().await;
+    for path in [
+        "/aether/invoke",
+        "/aether/resume",
+        "/v1/aether/invoke",
+        "/v1/aether/resume",
+    ] {
+        let (status, _) = call(app.clone(), "POST", path, Some(json!({})), None).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::NOT_FOUND,
+            "legacy route still served: {path}"
+        );
+    }
+    let (version_status, wrong_version) = call(
+        app.clone(),
+        "POST",
+        "/a2a",
+        Some(rpc(5, "GetTask", json!({"id":"missing"}))),
+        Some("0.3"),
+    )
+    .await;
+    assert_eq!(wrong_version["error"]["code"], -32009);
+    assert_eq!(version_status, axum::http::StatusCode::BAD_REQUEST);
+    let (_, unsupported) = call(
+        app.clone(),
+        "POST",
+        "/a2a",
+        Some(rpc(6, "SubscribeToTask", json!({"id":"missing"}))),
+        Some("1.0"),
+    )
+    .await;
+    assert_eq!(unsupported["error"]["code"], -32004);
+    let request = rpc(
+        7,
+        "SendMessage",
+        json!({"message":{"messageId":"same-id","role":"ROLE_USER","parts":[{"text":"same body"}]}}),
+    );
+    let (_, first) = call(
+        app.clone(),
+        "POST",
+        "/a2a",
+        Some(request.clone()),
+        Some("1.0"),
+    )
+    .await;
+    let (_, duplicate) = call(app.clone(), "POST", "/a2a", Some(request), Some("1.0")).await;
+    assert_eq!(
+        first["result"]["task"]["id"],
+        duplicate["result"]["task"]["id"]
+    );
+    let task_id = first["result"]["task"]["id"].as_str().unwrap();
+    let (_, foreign) = call(
+        app.clone(),
+        "POST",
+        "/a2a",
+        Some(rpc(
+            8,
+            "GetTask",
+            json!({"id":format!("{task_id}-other-principal")}),
+        )),
+        Some("1.0"),
+    )
+    .await;
+    assert_eq!(foreign["error"]["code"], -32001);
+    let (_, terminal_cancel) = call(
+        app.clone(),
+        "POST",
+        "/a2a",
+        Some(rpc(13, "CancelTask", json!({"id":task_id}))),
+        Some("1.0"),
+    )
+    .await;
+    assert_eq!(terminal_cancel["error"]["code"], -32002);
+    let malformed = rpc(
+        9,
+        "SendMessage",
+        json!({"message":{"messageId":"bad-decision","taskId":task_id,"contextId":first["result"]["task"]["contextId"],"role":"ROLE_USER","parts":[{"data":{"type":"approval.response","version":1,"optionId":"allow_once"}}]}}),
+    );
+    let (_, malformed) = call(app, "POST", "/a2a", Some(malformed), Some("1.0")).await;
+    assert_eq!(malformed["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn typed_approval_is_request_scoped_and_replayed_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let tasks = format!("sqlite:{}", dir.path().join("tasks.sqlite").display());
+    let sessions = format!("sqlite:{}", dir.path().join("sessions.sqlite").display());
+    let app = app_with(&tasks, &sessions, tool_gate_strategy(), None).await;
+    let (_,waiting)=call(app.clone(),"POST","/a2a",Some(rpc(10,"SendMessage",json!({"message":{"messageId":"gate-start","role":"ROLE_USER","parts":[{"text":"perform gated action"}]}}))),Some("1.0")).await;
+    let task = waiting["result"]["task"]["id"].as_str().unwrap().to_owned();
+    let request = waiting["result"]["task"]["status"]["message"]["parts"][1]["data"].clone();
+    assert_eq!(
+        waiting["result"]["task"]["status"]["state"],
+        "TASK_STATE_INPUT_REQUIRED"
+    );
+    assert_eq!(request["type"], "approval.request");
+    assert_eq!(request["requestId"].as_str().unwrap().len(), 36);
+    assert_eq!(request["action"], "tool_approval");
+    assert!(request["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["id"] == "allow_once"));
+    assert!(request["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["id"] == "modify"));
+    let context = waiting["result"]["task"]["contextId"].clone();
+    let request_id = request["requestId"].clone();
+    drop(app);
+    let app = app_with(&tasks, &sessions, Arc::new(Deterministic), None).await;
+    let decision = rpc(
+        11,
+        "SendMessage",
+        json!({"message":{"messageId":"decision-1","taskId":task,"contextId":context,"role":"ROLE_USER","parts":[{"data":{"type":"approval.response","version":1,"requestId":request_id,"optionId":"allow_once"}}]}}),
+    );
+    let (_, completed) = call(
+        app.clone(),
+        "POST",
+        "/a2a",
+        Some(decision.clone()),
+        Some("1.0"),
+    )
+    .await;
+    assert_eq!(
+        completed["result"]["task"]["status"]["state"],
+        "TASK_STATE_COMPLETED"
+    );
+    let (_, replayed) = call(app.clone(), "POST", "/a2a", Some(decision), Some("1.0")).await;
+    assert_eq!(replayed["result"]["task"]["id"], task);
+    let stale = rpc(
+        12,
+        "SendMessage",
+        json!({"message":{"messageId":"stale-decision","taskId":task,"contextId":context,"role":"ROLE_USER","parts":[{"data":{"type":"approval.response","version":1,"requestId":"stale-request","optionId":"allow_once"}}]}}),
+    );
+    let (_, stale) = call(app, "POST", "/a2a", Some(stale), Some("1.0")).await;
+    assert_eq!(stale["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn expired_gate_is_rejected_after_store_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let tasks = format!("sqlite:{}", dir.path().join("tasks.sqlite").display());
+    let sessions = format!("sqlite:{}", dir.path().join("sessions.sqlite").display());
+    let app = app_with(&tasks, &sessions, tool_gate_strategy(), Some(0)).await;
+    let (_,waiting)=call(app.clone(),"POST","/a2a",Some(rpc(20,"SendMessage",json!({"message":{"messageId":"exp-start","role":"ROLE_USER","parts":[{"text":"gated"}]}}))),Some("1.0")).await;
+    let task = waiting["result"]["task"]["id"].as_str().unwrap().to_owned();
+    let context = waiting["result"]["task"]["contextId"].clone();
+    let request_id =
+        waiting["result"]["task"]["status"]["message"]["parts"][1]["data"]["requestId"].clone();
+    drop(app);
+    let app = app_with(&tasks, &sessions, Arc::new(Deterministic), Some(0)).await;
+    let expired = rpc(
+        21,
+        "SendMessage",
+        json!({"message":{"messageId":"expired-decision","taskId":task,"contextId":context,"role":"ROLE_USER","parts":[{"data":{"type":"approval.response","version":1,"requestId":request_id,"optionId":"allow_once"}}]}}),
+    );
+    let (_, response) = call(app.clone(), "POST", "/a2a", Some(expired), Some("1.0")).await;
+    assert_eq!(response["error"]["message"], "Decision request has expired");
+    let (_, current) = call(
+        app,
+        "POST",
+        "/a2a",
+        Some(rpc(22, "GetTask", json!({"id":task}))),
+        Some("1.0"),
+    )
+    .await;
+    assert_eq!(current["result"]["status"]["state"], "TASK_STATE_FAILED");
+}
+
+#[tokio::test]
+async fn phase_gate_uses_native_phase_checkpoint_and_typed_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, phase_gate) in [("skill-a", true), ("skill-b", false)] {
+        let path = dir.path().join("system").join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {name}\nagentverse:\n  tools: []\n  phase_gate: {phase_gate}\n---\nTest skill.\n"),
+        ).unwrap();
+    }
+    let app = app_with_phase_gated_skills(dir.path()).await;
+    let (_, waiting) = call(app.clone(), "POST", "/a2a", Some(rpc(30,"SendMessage",json!({"message":{"messageId":"phase-start","role":"ROLE_USER","parts":[{"text":"skill-a"}]}}))), Some("1.0")).await;
+    assert_eq!(
+        waiting["result"]["task"]["status"]["state"],
+        "TASK_STATE_INPUT_REQUIRED"
+    );
+    let task = waiting["result"]["task"]["id"].clone();
+    let context = waiting["result"]["task"]["contextId"].clone();
+    let request = waiting["result"]["task"]["status"]["message"]["parts"][1]["data"].clone();
+    assert_eq!(request["action"], "phase_gate");
+    assert_eq!(request["details"]["fromSkill"], "skill-a");
+    assert_eq!(request["details"]["toSkill"], "skill-b");
+    assert!(request["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|o| o["id"] != "modify"));
+    let decision = rpc(
+        31,
+        "SendMessage",
+        json!({"message":{"messageId":"phase-allow","taskId":task,"contextId":context,"role":"ROLE_USER","parts":[{"data":{"type":"approval.response","version":1,"requestId":request["requestId"],"optionId":"allow_once"}}]}}),
+    );
+    let (_, completed) = call(app, "POST", "/a2a", Some(decision), Some("1.0")).await;
+    assert_eq!(
+        completed["result"]["task"]["status"]["state"],
+        "TASK_STATE_COMPLETED"
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_payload_is_published_and_tool_rejection_or_modification_resumes() {
+    let app = app_with(
+        "sqlite::memory:",
+        "sqlite::memory:",
+        checkpoint_gate_strategy(),
+        None,
+    )
+    .await;
+    let (_,waiting)=call(app.clone(),"POST","/a2a",Some(rpc(40,"SendMessage",json!({"message":{"messageId":"checkpoint-start","role":"ROLE_USER","parts":[{"text":"checkpoint"}]}}))),Some("1.0")).await;
+    let task = waiting["result"]["task"]["id"].clone();
+    let context = waiting["result"]["task"]["contextId"].clone();
+    let request = waiting["result"]["task"]["status"]["message"]["parts"][1]["data"].clone();
+    assert_eq!(request["action"], "skill_checkpoint");
+    let decision = rpc(
+        41,
+        "SendMessage",
+        json!({"message":{"messageId":"checkpoint-allow","taskId":task,"contextId":context,"role":"ROLE_USER","parts":[{"data":{"type":"approval.response","version":1,"requestId":request["requestId"],"optionId":"allow_once"}}]}}),
+    );
+    let (_, completed) = call(app, "POST", "/a2a", Some(decision), Some("1.0")).await;
+    assert_eq!(
+        completed["result"]["task"]["status"]["state"],
+        "TASK_STATE_COMPLETED"
+    );
+    assert_eq!(
+        completed["result"]["task"]["artifacts"][0]["parts"][0]["data"],
+        json!({"recordId":"rec-7","approved":true})
+    );
+
+    for (option, extra) in [
+        ("reject", json!({"reason":"deny this action"})),
+        ("modify", json!({"value":{"path":"safe.txt"}})),
+    ] {
+        let app = app_with(
+            "sqlite::memory:",
+            "sqlite::memory:",
+            tool_gate_strategy(),
+            None,
+        )
+        .await;
+        let (_,waiting)=call(app.clone(),"POST","/a2a",Some(rpc(42,"SendMessage",json!({"message":{"messageId":format!("tool-start-{option}"),"role":"ROLE_USER","parts":[{"text":"run action"}]}}))),Some("1.0")).await;
+        let task = waiting["result"]["task"]["id"].clone();
+        let context = waiting["result"]["task"]["contextId"].clone();
+        let request = waiting["result"]["task"]["status"]["message"]["parts"][1]["data"].clone();
+        let mut response = json!({"type":"approval.response","version":1,"requestId":request["requestId"],"optionId":option});
+        if let Some(object) = extra.as_object() {
+            for (key, value) in object {
+                response[key] = value.clone();
+            }
+        }
+        let decision = rpc(
+            43,
+            "SendMessage",
+            json!({"message":{"messageId":format!("tool-decision-{option}"),"taskId":task,"contextId":context,"role":"ROLE_USER","parts":[{"data":response}]}}),
+        );
+        let (_, resolved) = call(app, "POST", "/a2a", Some(decision), Some("1.0")).await;
+        assert_eq!(
+            resolved["result"]["task"]["status"]["state"], "TASK_STATE_COMPLETED",
+            "option {option}: {resolved}"
+        );
+    }
+}

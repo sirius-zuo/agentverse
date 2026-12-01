@@ -253,6 +253,27 @@ where
     }
     assert_eq!(claimed, 1);
     assert_eq!(applied, 7);
+    assert!(store
+        .lookup_applied_decision(
+            &claim.principal,
+            &claim.task_id,
+            &claim.request_id,
+            &claim.message_id,
+            &claim.payload_identity,
+        )
+        .await
+        .unwrap()
+        .is_some());
+    assert!(store
+        .lookup_applied_decision(
+            &claim.principal,
+            &claim.task_id,
+            &claim.request_id,
+            "different-message",
+            &claim.payload_identity,
+        )
+        .await
+        .is_err());
     let mut conflicting = claim.clone();
     conflicting.payload_identity = "other".into();
     assert!(store.claim_decision(conflicting).await.is_err());
@@ -385,6 +406,17 @@ where
         reopened.claim_decision(claim).await.unwrap(),
         ClaimResult::AlreadyApplied(_)
     ));
+    assert!(reopened
+        .lookup_applied_decision(
+            &scoped("alice"),
+            &scoped("t1"),
+            &scoped("r1"),
+            &scoped("answer-1"),
+            "answer-body",
+        )
+        .await
+        .unwrap()
+        .is_some());
     let gate_claim = DecisionClaim {
         principal: scoped("alice"),
         task_id: scoped("race-task"),

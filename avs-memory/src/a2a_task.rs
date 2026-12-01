@@ -109,6 +109,17 @@ pub enum A2aTaskStoreError {
 pub trait A2aTaskStore: Send + Sync {
     async fn accept(&self, message: A2aMessage) -> Result<AcceptResult, A2aTaskStoreError>;
     async fn claim_decision(&self, claim: DecisionClaim) -> Result<ClaimResult, A2aTaskStoreError>;
+    /// Return the current task only when this exact principal/task/gate/message
+    /// receipt already committed. This is read-only and cannot authorize a new
+    /// decision or create a receipt.
+    async fn lookup_applied_decision(
+        &self,
+        principal: &str,
+        task_id: &str,
+        request_id: &str,
+        message_id: &str,
+        payload_identity: &str,
+    ) -> Result<Option<A2aTask>, A2aTaskStoreError>;
     async fn claim_execution(
         &self,
         principal: &str,

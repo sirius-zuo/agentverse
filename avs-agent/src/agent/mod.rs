@@ -129,6 +129,8 @@ pub struct Agent {
     skills: Option<SkillConfig>,
     hitl: Option<HitlConfig>,
     cleanup_config: crate::workers::CleanupConfig,
+    #[cfg(feature = "http")]
+    pub(crate) a2a: Option<crate::http::a2a::A2aService>,
 }
 
 #[cfg(test)]

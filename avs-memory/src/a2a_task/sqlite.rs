@@ -244,6 +244,31 @@ impl A2aTaskStore for SqliteA2aTaskStore {
         tx.commit().await.map_err(db)?;
         Ok(ClaimResult::Claimed)
     }
+    async fn lookup_applied_decision(
+        &self,
+        p: &str,
+        id: &str,
+        request_id: &str,
+        message_id: &str,
+        payload_identity: &str,
+    ) -> Result<Option<A2aTask>, A2aTaskStoreError> {
+        let prior=sqlx::query("SELECT d.message_id,d.payload_identity,r.task_id,r.payload_identity FROM a2a_decision_claims d JOIN a2a_message_receipts r ON r.principal=d.principal AND r.message_id=d.message_id WHERE d.principal=? AND d.task_id=? AND d.request_id=?")
+            .bind(p).bind(id).bind(request_id).fetch_optional(&self.pool).await.map_err(db)?;
+        let Some(prior) = prior else { return Ok(None) };
+        use sqlx::Row;
+        let stored_message: String = prior.try_get(0).map_err(db)?;
+        let stored_payload: String = prior.try_get(1).map_err(db)?;
+        let receipt_task: String = prior.try_get(2).map_err(db)?;
+        let receipt_payload: String = prior.try_get(3).map_err(db)?;
+        if stored_message != message_id
+            || stored_payload != payload_identity
+            || receipt_task != id
+            || receipt_payload != payload_identity
+        {
+            return Err(A2aTaskStoreError::ClaimConflict);
+        }
+        self.get(p, id).await
+    }
     async fn claim_execution(
         &self,
         p: &str,
