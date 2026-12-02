@@ -183,9 +183,7 @@ mod tests {
         let system_skill = skill("plain-skill", vec![], false, vec![]);
         let policy = HitlPolicy::from_system_skills([&system_skill]);
 
-        assert!(policy
-            .required_tool_names(Some("plain-skill"))
-            .is_empty());
+        assert!(policy.required_tool_names(Some("plain-skill")).is_empty());
         assert!(policy.required_tool_names(None).is_empty());
     }
 }
