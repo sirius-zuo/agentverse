@@ -172,6 +172,12 @@ references. A service principal is configured separately from the bearer key,
 so rotating that key does not change task ownership. Unauthenticated local
 loopback requests use the `local` principal.
 
+For a complete Aether client example, see the sibling project's
+[`examples/llm-planner`](../aether/examples/llm-planner) and
+[`examples/agentverse-pipeline`](../aether/examples/agentverse-pipeline).
+These use Agent Cards and the A2A endpoint above; the native `/invoke` and
+session routes remain separate APIs.
+
 ## Metrics
 
 AgentVerse library crates are instrumented with the OpenTelemetry metrics API
