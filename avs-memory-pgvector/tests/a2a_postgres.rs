@@ -1,18 +1,13 @@
 use agentverse_memory_pgvector::PostgresA2aTaskStore;
 use agentverse_test_utils::a2a_task_conformance::run_a2a_task_contract;
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use sqlx::{postgres::PgPoolOptions, AssertSqlSafe, PgPool};
+use uuid::Uuid;
 
-async fn isolated_schema(url: &str, prefix: &str) -> (PgPool, PgPool, String) {
+async fn isolated_schema(url: &str) -> (PgPool, PgPool, String) {
     let admin = PgPool::connect(url).await.unwrap();
-    let schema = format!(
-        "{prefix}_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    let schema = format!("a2a_test_{}", Uuid::new_v4().simple());
+    // The fixed prefix and hex UUID form a valid PostgreSQL identifier.
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -21,7 +16,8 @@ async fn isolated_schema(url: &str, prefix: &str) -> (PgPool, PgPool, String) {
         .after_connect(move |connection, _metadata| {
             let connection_schema = connection_schema.clone();
             Box::pin(async move {
-                sqlx::query(&format!("SET search_path TO {connection_schema}"))
+                sqlx::query("SELECT set_config('search_path', $1, false)")
+                    .bind(connection_schema)
                     .execute(connection)
                     .await?;
                 Ok(())
@@ -35,7 +31,8 @@ async fn isolated_schema(url: &str, prefix: &str) -> (PgPool, PgPool, String) {
 
 async fn drop_schema(pool: PgPool, admin: PgPool, schema: &str) {
     pool.close().await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    // The schema name comes from isolated_schema.
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
         .await
         .unwrap();
@@ -46,7 +43,7 @@ async fn drop_schema(pool: PgPool, admin: PgPool, schema: &str) {
 async fn postgres_a2a_task_store_conforms() {
     let url = std::env::var("TEST_DATABASE_URL")
         .expect("TEST_DATABASE_URL must point at a disposable database");
-    let (pool, admin, schema) = isolated_schema(&url, "a2a_contract").await;
+    let (pool, admin, schema) = isolated_schema(&url).await;
     run_a2a_task_contract(|| {
         let pool = pool.clone();
         async move { PostgresA2aTaskStore::from_pool(pool).await.unwrap() }
@@ -59,7 +56,7 @@ async fn postgres_a2a_task_store_conforms() {
 async fn postgres_incompatible_task_schema_is_rejected_without_ddl_or_data_loss() {
     let url = std::env::var("TEST_DATABASE_URL")
         .expect("TEST_DATABASE_URL must point at a disposable database");
-    let (pool, admin, schema) = isolated_schema(&url, "a2a_incompat").await;
+    let (pool, admin, schema) = isolated_schema(&url).await;
     sqlx::query("CREATE TABLE a2a_task_schema(version INTEGER NOT NULL)")
         .execute(&pool)
         .await

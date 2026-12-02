@@ -17,4 +17,4 @@ chrono = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-sqlx = { version = "0.8", features = ["runtime-tokio", "tls-none", "sqlite"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-none", "sqlite"] }
