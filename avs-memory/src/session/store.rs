@@ -271,6 +271,8 @@ pub enum InterruptedState {
     },
 }
 
+type A2aExecutionClaim<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, Option<u64>);
+
 impl InterruptedState {
     pub fn approval_id_str(&self) -> &str {
         match self {
@@ -281,7 +283,7 @@ impl InterruptedState {
         }
     }
 
-    pub fn a2a_execution_claim(&self) -> Option<(&str, &str, &str, Option<&str>, Option<u64>)> {
+    pub fn a2a_execution_claim(&self) -> Option<A2aExecutionClaim<'_>> {
         match self {
             Self::A2aExecution {
                 principal,
