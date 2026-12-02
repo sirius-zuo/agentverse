@@ -15,3 +15,5 @@ mod tests {
         assert!(!session_id.to_string().is_empty());
     }
 }
+
+pub mod a2a_task_conformance;

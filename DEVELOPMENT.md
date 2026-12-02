@@ -276,6 +276,14 @@ tokio::signal::ctrl_c().await.unwrap();
 
 Binding a non-loopback `HOST` without `API_KEY` now aborts startup unless `ALLOW_INSECURE=true`.
 
+For A2A callers, enable the `http` feature, configure `A2aConfig` and a
+durable `A2aTaskStore` with `AgentBuilder::with_a2a`, then start the listener
+with `with_http_server()`. Verify discovery at
+`GET /.well-known/agent-card.json` and requests at `POST /a2a`. Keep these
+routes distinct from the native `/invoke` and session APIs. See
+[`wiki/http-sidecar.md`](wiki/http-sidecar.md) and the sibling Aether
+[`llm-planner` example](../aether/examples/llm-planner).
+
 ### Option 4: Anthropic Claude
 
 ```rust

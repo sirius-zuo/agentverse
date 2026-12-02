@@ -156,15 +156,27 @@ curl -X DELETE http://localhost:3000/sessions/<session_id> \
 
 Session ownership is enforced: `user_id` is checked against the session before any access.
 
-### `POST /aether/invoke`
+### A2A service
 
-Aether-compatible HTTP invoke route.
+With the `http` feature, configure the A2A service with
+`AgentBuilder::with_a2a(config, task_store)` and start the listener with
+`with_http_server()`. The public discovery card is available at
+`GET /.well-known/agent-card.json`; A2A 1.0 JSON-RPC is served at `POST /a2a`.
+The service advertises `SendMessage`, `GetTask`, `ListTasks`, and `CancelTask`.
+Streaming, push notifications, and file parts are not advertised or accepted.
+Use `configuration.returnImmediately: true` for asynchronous work and poll with
+`GetTask`; the default request waits for a terminal or input-required state.
 
-```bash
-curl -X POST http://localhost:3000/aether/invoke \
-  -H "Content-Type: application/json" \
-  -d '{"id":"<uuid>","kind":"invoke","payload":{"input":"Hello"},"metadata":{}}'
-```
+The task store keeps caller-scoped receipts, decisions, and runtime session
+references. A service principal is configured separately from the bearer key,
+so rotating that key does not change task ownership. Unauthenticated local
+loopback requests use the `local` principal.
+
+For a complete Aether client example, see the sibling project's
+[`examples/llm-planner`](../aether/examples/llm-planner) and
+[`examples/agentverse-pipeline`](../aether/examples/agentverse-pipeline).
+These use Agent Cards and the A2A endpoint above; the native `/invoke` and
+session routes remain separate APIs.
 
 ## Metrics
 

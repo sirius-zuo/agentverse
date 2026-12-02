@@ -350,10 +350,13 @@ version = "0.1.0"
 dependencies = [
  "agentverse",
  "agentverse-agent",
+ "agentverse-memory",
  "agentverse-session",
  "agentverse-strategy",
  "agentverse-tools",
  "chrono",
+ "serde_json",
+ "sqlx",
  "tokio",
 ]
 

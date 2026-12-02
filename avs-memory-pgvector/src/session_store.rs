@@ -589,6 +589,33 @@ impl SessionMemory for PostgresSessionMemory {
         Ok(())
     }
 
+    async fn set_interrupted_state_if_empty(
+        &self,
+        session_id: SessionId,
+        state_json: &str,
+    ) -> Result<bool, SessionMemoryError> {
+        let result = sqlx::query(
+            "UPDATE sessions SET interrupted_state = $1 WHERE id = $2 AND interrupted_state IS NULL",
+        )
+        .bind(state_json)
+        .bind(session_id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| SessionMemoryError::Database(e.to_string()))?;
+        if result.rows_affected() == 0 {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = $1)")
+                    .bind(session_id.to_string())
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(|e| SessionMemoryError::Database(e.to_string()))?;
+            if !exists {
+                return Err(SessionMemoryError::NotFound(session_id));
+            }
+        }
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn get_interrupted_state(
         &self,
         session_id: SessionId,
@@ -610,3 +637,31 @@ impl SessionMemory for PostgresSessionMemory {
 #[cfg(test)]
 #[path = "session_store_content_codec_tests.rs"]
 mod content_codec_tests;
+
+#[cfg(test)]
+mod interrupted_state_atomicity_tests {
+    use super::*;
+    use agentverse_memory::session::SessionMemory;
+
+    #[tokio::test]
+    #[ignore = "requires a disposable live PostgreSQL database via TEST_DATABASE_URL"]
+    async fn set_interrupted_state_if_empty_serializes_competing_claims() {
+        let url = std::env::var("TEST_DATABASE_URL")
+            .expect("TEST_DATABASE_URL must point at a disposable database");
+        let store = PostgresSessionMemory::new(&url).await.unwrap();
+        let session = store.create("a2a-checkpoint-atomicity-test").await.unwrap();
+        let (first, second) = tokio::join!(
+            store.set_interrupted_state_if_empty(session.id, "first-claim"),
+            store.set_interrupted_state_if_empty(session.id, "second-claim"),
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_ne!(first, second, "exactly one competing checkpoint should win");
+        let stored = store.get_interrupted_state(session.id).await.unwrap();
+        assert_eq!(
+            stored.as_deref(),
+            Some(if first { "first-claim" } else { "second-claim" })
+        );
+        store.delete_session(session.id).await.unwrap();
+    }
+}

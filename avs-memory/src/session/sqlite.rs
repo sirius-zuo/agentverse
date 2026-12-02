@@ -465,6 +465,33 @@ impl SessionMemory for SqliteSessionMemory {
         Ok(())
     }
 
+    async fn set_interrupted_state_if_empty(
+        &self,
+        session_id: SessionId,
+        state_json: &str,
+    ) -> Result<bool, SessionMemoryError> {
+        let result = sqlx::query(
+            "UPDATE sessions SET interrupted_state = ? WHERE id = ? AND interrupted_state IS NULL",
+        )
+        .bind(state_json)
+        .bind(session_id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| SessionMemoryError::Database(e.to_string()))?;
+        if result.rows_affected() == 0 {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?)")
+                    .bind(session_id.to_string())
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(|e| SessionMemoryError::Database(e.to_string()))?;
+            if !exists {
+                return Err(SessionMemoryError::NotFound(session_id));
+            }
+        }
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn get_interrupted_state(
         &self,
         session_id: SessionId,

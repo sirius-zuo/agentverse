@@ -17,9 +17,7 @@ fn store_err_status(e: &SessionMemoryError) -> StatusCode {
 }
 
 /// Single source of truth for `AgentError -> StatusCode`, shared by every HTTP
-/// handler in this module and by `aether::aether_resume` (the only caller of
-/// `Agent::resume`, and so the only path that can actually produce
-/// `IncompatiblePersistedInterrupt`). Centralized so a future non-500
+/// handler in this module. Centralized so a future non-500
 /// `AgentError` variant only needs a status decision made once, not
 /// hand-copied into every match block that touches `AgentError`.
 pub(super) fn status_for_agent_error(e: &AgentError) -> StatusCode {

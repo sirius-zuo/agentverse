@@ -33,6 +33,8 @@ pub struct AgentBuilder {
     skills: Option<SkillConfig>,
     hitl: Option<HitlConfig>,
     cleanup_config: Option<crate::workers::CleanupConfig>,
+    #[cfg(feature = "http")]
+    a2a: Option<crate::http::a2a::A2aService>,
 }
 
 impl AgentBuilder {
@@ -57,11 +59,28 @@ impl AgentBuilder {
             skills: None,
             hitl: None,
             cleanup_config: None,
+            #[cfg(feature = "http")]
+            a2a: None,
         }
     }
 
     pub fn with_http_server(mut self) -> Self {
         self.enable_http_server = true;
+        self
+    }
+
+    /// Configure the A2A 1.0 JSON-RPC HTTP service and its durable task store.
+    /// Enable the listener separately with `.with_http_server()`.
+    #[cfg(feature = "http")]
+    pub fn with_a2a(
+        mut self,
+        config: crate::http::a2a::A2aConfig,
+        task_store: Arc<dyn agentverse_memory::a2a_task::A2aTaskStore>,
+    ) -> Self {
+        self.a2a = Some(crate::http::a2a::A2aService {
+            config: Arc::new(config),
+            store: task_store,
+        });
         self
     }
 
@@ -140,6 +159,8 @@ impl AgentBuilder {
             skills: self.skills,
             hitl,
             cleanup_config: self.cleanup_config.unwrap_or_default(),
+            #[cfg(feature = "http")]
+            a2a: self.a2a,
         });
 
         agent.spawn_background_workers(session_memory_for_workers);

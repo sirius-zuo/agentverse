@@ -7,9 +7,14 @@ rust-version.workspace = true
 
 [dependencies]
 agentverse = { path = "../avs-core" }
+agentverse-memory = { path = "../avs-memory" }
+serde_json.workspace = true
 agentverse-agent = { path = "../avs-agent" }
 agentverse-session = { path = "../avs-session" }
 agentverse-strategy = { path = "../avs-strategy" }
 agentverse-tools = { path = "../avs-tools" }
 chrono = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-none", "sqlite"] }

@@ -136,6 +136,23 @@ impl SessionManager {
         session_id: SessionId,
         state_json: Option<&str>,
     ) -> Result<(), SessionMemoryError> {
+        if let Some(state_json) = state_json {
+            let wrapped_json =
+                agentverse_memory::session::wrap_a2a_execution_state(session_id, state_json)
+                    .map_err(|e| SessionMemoryError::Database(e.to_string()))?;
+            if let Some(wrapped_json) = wrapped_json {
+                let saved = self
+                    .store
+                    .set_interrupted_state_if_empty(session_id, &wrapped_json)
+                    .await?;
+                if !saved {
+                    return Err(SessionMemoryError::Database(
+                        "session already has a pending interrupt; refusing to replace it during A2A execution".into(),
+                    ));
+                }
+                return Ok(());
+            }
+        }
         self.store
             .set_interrupted_state(session_id, state_json)
             .await

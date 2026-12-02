@@ -20,6 +20,12 @@ fn get_api_key() -> &'static Option<String> {
 
 /// API key authentication middleware.
 pub async fn auth_middleware(req: Request<Body>, next: Next) -> Response {
+    // Agent Cards are the public discovery document, including when the RPC
+    // endpoint itself requires bearer authentication.
+    if req.method() == axum::http::Method::GET && req.uri().path() == "/.well-known/agent-card.json"
+    {
+        return next.run(req).await;
+    }
     if let Some(ref key) = *get_api_key() {
         let auth_header = req
             .headers()
