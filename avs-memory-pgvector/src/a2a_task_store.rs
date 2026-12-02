@@ -100,6 +100,12 @@ fn row(r: PgRow) -> Result<A2aTask, A2aTaskStoreError> {
 impl A2aTaskStore for PostgresA2aTaskStore {
     async fn accept(&self, m: A2aMessage) -> Result<AcceptResult, A2aTaskStoreError> {
         let mut tx = self.pool.begin().await.map_err(db)?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
+            .bind(&m.principal)
+            .bind(&m.context_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
         let inserted=sqlx::query("INSERT INTO a2a_message_receipts(principal,message_id,payload_identity,task_id,created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(principal,message_id) DO NOTHING RETURNING task_id").bind(&m.principal).bind(&m.message_id).bind(&m.payload_identity).bind(&m.task_id).bind(chrono::Utc::now().timestamp_micros()).fetch_optional(&mut *tx).await.map_err(db)?;
         if inserted.is_none() {
             let r=sqlx::query("SELECT payload_identity,task_id FROM a2a_message_receipts WHERE principal=$1 AND message_id=$2").bind(&m.principal).bind(&m.message_id).fetch_one(&mut *tx).await.map_err(db)?;
@@ -146,7 +152,13 @@ impl A2aTaskStore for PostgresA2aTaskStore {
             tx.commit().await.map_err(db)?;
             return Ok(AcceptResult::ExistingTask(task));
         }
-        sqlx::query("INSERT INTO a2a_tasks(principal,task_id,context_id,session_id,state,immutable_input,messages,artifacts,created_at,updated_at) VALUES($1,$2,$3,$4,'submitted',$5,jsonb_build_array($5),'[]'::jsonb,$6,$6)").bind(&m.principal).bind(&m.task_id).bind(&m.context_id).bind(&m.session_id).bind(m.input).bind(now).execute(&mut *tx).await.map_err(db)?;
+        let session_id = if let Some(session_id) = m.session_id.clone() {
+            Some(session_id)
+        } else {
+            sqlx::query_scalar::<_, Option<String>>("SELECT session_id FROM a2a_tasks WHERE principal=$1 AND context_id=$2 AND session_id IS NOT NULL ORDER BY created_at DESC LIMIT 1")
+                .bind(&m.principal).bind(&m.context_id).fetch_optional(&mut *tx).await.map_err(db)?.flatten()
+        };
+        sqlx::query("INSERT INTO a2a_tasks(principal,task_id,context_id,session_id,state,immutable_input,messages,artifacts,created_at,updated_at) VALUES($1,$2,$3,$4,'submitted',$5,jsonb_build_array($5),'[]'::jsonb,$6,$6)").bind(&m.principal).bind(&m.task_id).bind(&m.context_id).bind(session_id).bind(m.input).bind(now).execute(&mut *tx).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         self.get(&m.principal, &m.task_id)
             .await?
@@ -266,10 +278,14 @@ impl A2aTaskStore for PostgresA2aTaskStore {
     }
     async fn list(&self, p: &str, q: TaskListQuery) -> Result<TaskPage, A2aTaskStoreError> {
         let lim = q.limit.clamp(1, 100) as i64;
+        let total_size: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM a2a_tasks WHERE principal=$1 AND ($2::text IS NULL OR context_id=$2) AND ($3::text IS NULL OR state=$3 OR ($3='running' AND state='cancel_requested'))")
+            .bind(p).bind(&q.context_id).bind(&q.state).fetch_one(&self.pool).await.map_err(db)?;
         let rows = if let Some((t, id)) = q.before {
-            sqlx::query("SELECT * FROM a2a_tasks WHERE principal=$1 AND (created_at,task_id)<($2,$3) ORDER BY created_at DESC,task_id DESC LIMIT $4").bind(p).bind(t).bind(id).bind(lim+1).fetch_all(&self.pool).await.map_err(db)?
+            sqlx::query("SELECT * FROM a2a_tasks WHERE principal=$1 AND ($2::text IS NULL OR context_id=$2) AND ($3::text IS NULL OR state=$3 OR ($3='running' AND state='cancel_requested')) AND (updated_at,task_id)<($4,$5) ORDER BY updated_at DESC,task_id DESC LIMIT $6")
+                .bind(p).bind(&q.context_id).bind(&q.state).bind(t).bind(id).bind(lim+1).fetch_all(&self.pool).await.map_err(db)?
         } else {
-            sqlx::query("SELECT * FROM a2a_tasks WHERE principal=$1 ORDER BY created_at DESC,task_id DESC LIMIT $2").bind(p).bind(lim+1).fetch_all(&self.pool).await.map_err(db)?
+            sqlx::query("SELECT * FROM a2a_tasks WHERE principal=$1 AND ($2::text IS NULL OR context_id=$2) AND ($3::text IS NULL OR state=$3 OR ($3='running' AND state='cancel_requested')) ORDER BY updated_at DESC,task_id DESC LIMIT $4")
+                .bind(p).bind(&q.context_id).bind(&q.state).bind(lim+1).fetch_all(&self.pool).await.map_err(db)?
         };
         let mut tasks = rows.into_iter().map(row).collect::<Result<Vec<_>, _>>()?;
         let has_more = tasks.len() > lim as usize;
@@ -277,11 +293,15 @@ impl A2aTaskStore for PostgresA2aTaskStore {
             tasks.pop();
         }
         let next = if has_more {
-            tasks.last().map(|t| (t.created_at, t.task_id.clone()))
+            tasks.last().map(|t| (t.updated_at, t.task_id.clone()))
         } else {
             None
         };
-        Ok(TaskPage { tasks, next })
+        Ok(TaskPage {
+            tasks,
+            next,
+            total_size: total_size as u64,
+        })
     }
     async fn cancel(&self, p: &str, id: &str) -> Result<Option<A2aTask>, A2aTaskStoreError> {
         let mut tx = self.pool.begin().await.map_err(db)?;

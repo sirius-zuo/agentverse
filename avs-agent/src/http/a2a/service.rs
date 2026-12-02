@@ -16,9 +16,11 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use uuid::Uuid;
 
+pub type A2aOutputValidation = dyn Fn(&Value) -> Result<(), String> + Send + Sync;
+
 pub struct A2aOutputValidator {
     pub media_type: String,
-    pub validate: Arc<dyn Fn(&Value) -> Result<(), String> + Send + Sync>,
+    pub validate: Arc<A2aOutputValidation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +74,13 @@ struct RpcRequest {
     params: Value,
 }
 
+fn bearer_security_declarations() -> (Value, Value) {
+    (
+        json!({"BearerAuth":{"httpAuthSecurityScheme":{"scheme":"Bearer"}}}),
+        json!([{"schemes":{"BearerAuth":{"list":[]}}}]),
+    )
+}
+
 async fn a2a_card(State(state): State<A2aState>) -> impl IntoResponse {
     let c = &state.service.config;
     let bearer = std::env::var("API_KEY")
@@ -88,8 +97,9 @@ async fn a2a_card(State(state): State<A2aState>) -> impl IntoResponse {
         "skills": c.public_skills,
     });
     if bearer {
-        card["securitySchemes"] = json!({"BearerAuth":{"type":"http","scheme":"bearer"}});
-        card["securityRequirements"] = json!([{"BearerAuth":[]}]);
+        let (schemes, requirements) = bearer_security_declarations();
+        card["securitySchemes"] = schemes;
+        card["securityRequirements"] = requirements;
     }
     (StatusCode::OK, Json(card))
 }
@@ -197,7 +207,7 @@ fn bad_params(message: &str) -> RpcError {
     RpcError::new(-32602, message)
 }
 
-fn task_value(task: &A2aTask) -> Value {
+fn task_value(task: &A2aTask, include_artifacts: bool) -> Value {
     let status_message = task.pending_request.as_ref().map(|request| {
         let text = request.get("prompt").and_then(Value::as_str).unwrap_or("Input required");
         json!({"messageId":task.checkpoint_id,"role":"ROLE_AGENT","parts":[{"text":text},{"data":request,"mediaType":"application/json"}],"taskId":task.task_id,"contextId":task.context_id})
@@ -206,19 +216,26 @@ fn task_value(task: &A2aTask) -> Value {
     if let Some(message) = status_message {
         status["message"] = message;
     }
-    let artifacts = task
-        .artifacts
-        .iter()
-        .filter_map(|v| serde_json::from_value::<Artifact>(v.clone()).ok())
-        .map(|a| serde_json::to_value(a).unwrap_or(Value::Null))
-        .collect::<Vec<_>>();
+    let artifacts = if include_artifacts {
+        task.artifacts
+            .iter()
+            .filter_map(|v| serde_json::from_value::<Artifact>(v.clone()).ok())
+            .map(|a| serde_json::to_value(a).unwrap_or(Value::Null))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let history = task
         .messages
         .iter()
         .filter_map(|v| serde_json::from_value::<Message>(v.clone()).ok())
         .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
         .collect::<Vec<_>>();
-    let mut output = json!({"id":task.task_id,"contextId":task.context_id,"status":status,"artifacts":artifacts,"history":history});
+    let mut output =
+        json!({"id":task.task_id,"contextId":task.context_id,"status":status,"history":history});
+    if include_artifacts {
+        output["artifacts"] = json!(artifacts);
+    }
     if task.state == "cancel_requested" {
         output["metadata"] = json!({"cancellationRequested":true});
     }
@@ -272,6 +289,13 @@ async fn send_message(state: &A2aState, principal: &str, params: Value) -> Resul
             .await
             .map_err(store_error)?
             .ok_or_else(|| RpcError::new(-32001, "Task not found"))?;
+        if message
+            .context_id
+            .as_deref()
+            .is_some_and(|context| context != prior.context_id)
+        {
+            return Err(bad_params("message contextId does not match the task"));
+        }
         let approval_reply = message
             .parts
             .iter()
@@ -296,22 +320,16 @@ async fn send_message(state: &A2aState, principal: &str, params: Value) -> Resul
                 .get("optionId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| bad_params("approval.response.optionId is required"))?;
+            let replay = state
+                .service
+                .store
+                .lookup_applied_decision(principal, task_id, request_id, &msg_id, &body_identity)
+                .await
+                .map_err(store_error)?;
+            if let Some(task) = replay {
+                return Ok(json!({"task":task_value(&task, true)}));
+            }
             let Some(pending) = prior.pending_request.as_ref() else {
-                let replay = state
-                    .service
-                    .store
-                    .lookup_applied_decision(
-                        principal,
-                        task_id,
-                        request_id,
-                        &msg_id,
-                        &body_identity,
-                    )
-                    .await
-                    .map_err(store_error)?;
-                if let Some(task) = replay {
-                    return Ok(json!({"task":task_value(&task)}));
-                }
                 return Err(RpcError::new(
                     -32602,
                     "Decision request is stale or has not been applied",
@@ -354,6 +372,40 @@ async fn send_message(state: &A2aState, principal: &str, params: Value) -> Resul
             {
                 return Err(bad_params("optionId is not permitted for this request"));
             }
+            if reply.get("version").and_then(Value::as_u64)
+                != pending.get("version").and_then(Value::as_u64)
+            {
+                return Err(bad_params(
+                    "approval.response version does not match the request",
+                ));
+            }
+            if reply.as_object().is_some_and(|fields| {
+                fields.keys().any(|key| {
+                    ![
+                        "type",
+                        "version",
+                        "requestId",
+                        "optionId",
+                        "value",
+                        "reason",
+                    ]
+                    .contains(&key.as_str())
+                })
+            }) {
+                return Err(bad_params("approval.response contains unsupported fields"));
+            }
+            if option_id == "modify" {
+                let advertised = options.iter().any(|option| {
+                    option.get("id").and_then(Value::as_str) == Some("modify")
+                        && option.get("input").is_some()
+                });
+                let value = reply.get("value");
+                if !advertised || !value.is_some_and(Value::is_object) {
+                    return Err(bad_params(
+                        "modify value does not match the advertised input",
+                    ));
+                }
+            }
             let decision = approval_decision(
                 option_id,
                 reply.get("value").cloned(),
@@ -376,7 +428,7 @@ async fn send_message(state: &A2aState, principal: &str, params: Value) -> Resul
             {
                 ClaimResult::AlreadyApplied(_) => {
                     return Ok(
-                        json!({"task":task_value(&state.service.store.get(principal,task_id).await.map_err(store_error)?.ok_or_else(||RpcError::new(-32001,"Task not found"))?)}),
+                        json!({"task":task_value(&state.service.store.get(principal,task_id).await.map_err(store_error)?.ok_or_else(||RpcError::new(-32001,"Task not found"))?, true)}),
                     )
                 }
                 ClaimResult::Claimed => {}
@@ -412,7 +464,7 @@ async fn send_message(state: &A2aState, principal: &str, params: Value) -> Resul
                 .get(principal, task_id)
                 .await
                 .map_err(store_error)?
-                .map(|t| json!({"task":task_value(&t)}))
+                .map(|t| json!({"task":task_value(&t, true)}))
                 .ok_or_else(|| RpcError::new(-32001, "Task not found"));
         }
         let prior_message_count = prior.messages.len();
@@ -446,10 +498,10 @@ async fn send_message(state: &A2aState, principal: &str, params: Value) -> Resul
     let is_new = accepted.is_new();
     let task = accepted.task().clone();
     if is_replay {
-        return Ok(json!({"task":task_value(&task)}));
+        return Ok(json!({"task":task_value(&task, true)}));
     }
     if !is_new && task.state != "submitted" {
-        return Ok(json!({"task":task_value(&task)}));
+        return Ok(json!({"task":task_value(&task, true)}));
     }
     let session_id = if let Some(id) = task.session_id.clone() {
         id
@@ -504,7 +556,7 @@ async fn send_message(state: &A2aState, principal: &str, params: Value) -> Resul
             .get(principal, &task.task_id)
             .await
             .map_err(store_error)?
-            .map(|t| json!({"task":task_value(&t)}))
+            .map(|t| json!({"task":task_value(&t, true)}))
             .ok_or_else(|| RpcError::new(-32001, "Task not found"));
     }
     run_task(
@@ -523,7 +575,7 @@ async fn send_message(state: &A2aState, principal: &str, params: Value) -> Resul
         .get(principal, &task.task_id)
         .await
         .map_err(store_error)?
-        .map(|t| json!({"task":task_value(&t)}))
+        .map(|t| json!({"task":task_value(&t, true)}))
         .ok_or_else(|| RpcError::new(-32001, "Task not found"))
 }
 
@@ -826,15 +878,43 @@ async fn get_task(state: &A2aState, principal: &str, params: Value) -> Result<Va
         .get(principal, id)
         .await
         .map_err(store_error)?
-        .map(|t| task_value(&t))
+        .map(|t| task_value(&t, true))
         .ok_or_else(|| RpcError::new(-32001, "Task not found"))
 }
+
+fn parse_task_state(value: &str) -> Result<String, RpcError> {
+    match value {
+        "TASK_STATE_SUBMITTED" => Ok("submitted".into()),
+        "TASK_STATE_WORKING" => Ok("running".into()),
+        "TASK_STATE_INPUT_REQUIRED" => Ok("input_required".into()),
+        "TASK_STATE_COMPLETED" => Ok("completed".into()),
+        "TASK_STATE_CANCELED" => Ok("canceled".into()),
+        "TASK_STATE_FAILED" => Ok("failed".into()),
+        "TASK_STATE_REJECTED" => Ok("rejected".into()),
+        "TASK_STATE_AUTH_REQUIRED" => Ok("auth_required".into()),
+        _ => Err(bad_params("status is not a recognized task state")),
+    }
+}
+
 async fn list_tasks(state: &A2aState, principal: &str, params: Value) -> Result<Value, RpcError> {
     let limit = params
         .get("pageSize")
         .and_then(Value::as_u64)
         .unwrap_or(50)
         .clamp(1, 100) as u32;
+    let context_id = params
+        .get("contextId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let task_state = params
+        .get("status")
+        .and_then(Value::as_str)
+        .map(parse_task_state)
+        .transpose()?;
+    let include_artifacts = params
+        .get("includeArtifacts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let before = params
         .get("pageToken")
         .and_then(Value::as_str)
@@ -851,27 +931,40 @@ async fn list_tasks(state: &A2aState, principal: &str, params: Value) -> Result<
     let page = state
         .service
         .store
-        .list(principal, TaskListQuery { limit, before })
+        .list(
+            principal,
+            TaskListQuery {
+                limit,
+                before,
+                context_id,
+                state: task_state,
+            },
+        )
         .await
         .map_err(store_error)?;
-    let tasks = page.tasks.iter().map(task_value).collect::<Vec<_>>();
+    let tasks = page
+        .tasks
+        .iter()
+        .map(|task| task_value(task, include_artifacts))
+        .collect::<Vec<_>>();
     let token = page.next.map(|(ts, id)| format!("{ts}|{id}"));
-    Ok(json!({"tasks":tasks,"nextPageToken":token,"pageSize":limit}))
+    let response = json!({"tasks":tasks,"totalSize":page.total_size,"pageSize":limit,"nextPageToken":token.unwrap_or_default()});
+    Ok(response)
 }
 async fn cancel_task(state: &A2aState, principal: &str, params: Value) -> Result<Value, RpcError> {
     let id = params
         .get("id")
         .and_then(Value::as_str)
         .ok_or_else(|| bad_params("id is required"))?;
-    let task = state
+    let prior = state
         .service
         .store
-        .cancel(principal, id)
+        .get(principal, id)
         .await
         .map_err(store_error)?
         .ok_or_else(|| RpcError::new(-32001, "Task not found"))?;
     if matches!(
-        task.state.as_str(),
+        prior.state.as_str(),
         "completed" | "failed" | "canceled" | "rejected"
     ) {
         return Err(RpcError::new(
@@ -879,13 +972,194 @@ async fn cancel_task(state: &A2aState, principal: &str, params: Value) -> Result
             "Task is terminal and cannot be canceled",
         ));
     }
-    Ok(task_value(&task))
+    let task = state
+        .service
+        .store
+        .cancel(principal, id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| RpcError::new(-32001, "Task not found"))?;
+    if !matches!(task.state.as_str(), "canceled" | "cancel_requested") {
+        return Err(RpcError::new(
+            -32002,
+            "Task is terminal and cannot be canceled",
+        ));
+    }
+    Ok(task_value(&task, true))
+}
+
+async fn recover_tasks(state: A2aState, started_at: i64) {
+    let mut principals = vec!["local".to_owned()];
+    if !principals.contains(&state.service.config.principal) {
+        principals.push(state.service.config.principal.clone());
+    }
+    for principal in principals {
+        let mut before = None;
+        loop {
+            let page = match state
+                .service
+                .store
+                .list(
+                    &principal,
+                    TaskListQuery {
+                        limit: 100,
+                        before,
+                        context_id: None,
+                        state: None,
+                    },
+                )
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::error!(%error, "A2A task recovery listing failed");
+                    break;
+                }
+            };
+            let next = page.next.clone();
+            for task in page.tasks {
+                if task.created_at >= started_at {
+                    continue;
+                }
+                if task.state == "running" && task.execution_claim_id.is_some() {
+                    let update = TaskUpdate {
+                        state: Some("failed".into()),
+                        checkpoint: Some(
+                            json!({"uncertain":true,"error":"worker stopped after execution was claimed; native effects may have occurred, so automatic replay was suppressed"}),
+                        ),
+                        clear_pending_request: true,
+                        ..Default::default()
+                    };
+                    if let Err(error) = state
+                        .service
+                        .store
+                        .update(&principal, &task.task_id, Some("running"), None, update)
+                        .await
+                    {
+                        tracing::error!(%error, task_id = %task.task_id, "Could not persist A2A execution uncertainty");
+                    }
+                    continue;
+                }
+                if task.state != "submitted" || task.execution_claim_id.is_some() {
+                    continue;
+                }
+                let message: Message = match serde_json::from_value(task.immutable_input.clone()) {
+                    Ok(message) => message,
+                    Err(error) => {
+                        tracing::error!(%error, task_id = %task.task_id, "Cannot decode unclaimed A2A task input during recovery");
+                        continue;
+                    }
+                };
+                let input = match translate_input(&message.parts) {
+                    Ok(input) => input,
+                    Err(error) => {
+                        let _ = state
+                            .service
+                            .store
+                            .update(
+                                &principal,
+                                &task.task_id,
+                                Some("submitted"),
+                                None,
+                                TaskUpdate {
+                                    state: Some("failed".into()),
+                                    checkpoint: Some(json!({"error":error.message})),
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                        continue;
+                    }
+                };
+                let decision_record = task
+                    .messages
+                    .last()
+                    .filter(|value| value.get("approvalResponse").is_some());
+                let decision = decision_record.and_then(|record| {
+                    let approval = record.get("approvalResponse")?;
+                    let id = approval.get("requestId")?.as_str()?.parse().ok()?;
+                    let decision =
+                        serde_json::from_value::<ApprovalDecision>(record.get("decision")?.clone())
+                            .ok()?;
+                    Some((id, decision))
+                });
+                if decision_record.is_some() && decision.is_none() {
+                    let _ = state.service.store.update(&principal, &task.task_id, Some("submitted"), None, TaskUpdate {
+                        state: Some("failed".into()), checkpoint: Some(json!({"uncertain":true,"reason":"committed approval receipt could not be reconstructed; automatic replay was suppressed"})), ..Default::default()
+                    }).await;
+                    continue;
+                }
+                let session_id = if let Some(session_id) = task.session_id.clone() {
+                    session_id
+                } else {
+                    let Ok(session_id) = state.agent.create_session(&principal).await else {
+                        continue;
+                    };
+                    let session_id = session_id.to_string();
+                    match state
+                        .service
+                        .store
+                        .update(
+                            &principal,
+                            &task.task_id,
+                            Some("submitted"),
+                            None,
+                            TaskUpdate {
+                                session_id: Some(session_id.clone()),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    {
+                        Ok(true) => session_id,
+                        _ => continue,
+                    }
+                };
+                if let Err(error) = run_task(
+                    &state,
+                    &principal,
+                    &task.task_id,
+                    &task.context_id,
+                    &session_id,
+                    input,
+                    decision,
+                )
+                .await
+                {
+                    tracing::error!(message = %error.message, task_id = %task.task_id, "A2A unclaimed task recovery failed");
+                }
+            }
+            let Some(next) = next else { break };
+            before = Some(next);
+        }
+    }
 }
 
 pub(crate) fn rpc_router(agent: Arc<Agent>, service: A2aService) -> axum::Router {
     let state = A2aState { agent, service };
+    let started_at = chrono::Utc::now().timestamp_micros();
+    tokio::spawn(recover_tasks(state.clone(), started_at));
     axum::Router::new()
         .route("/.well-known/agent-card.json", axum::routing::get(a2a_card))
         .route("/a2a", axum::routing::post(a2a_rpc))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod a2a_wire_shape_tests {
+    use super::bearer_security_declarations;
+    use serde_json::json;
+
+    #[test]
+    fn bearer_card_uses_a2a_security_scheme_oneof_and_requirement_shape() {
+        let (schemes, requirements) = bearer_security_declarations();
+        assert_eq!(
+            schemes,
+            json!({"BearerAuth":{"httpAuthSecurityScheme":{"scheme":"Bearer"}}})
+        );
+        assert_eq!(
+            requirements,
+            json!([{"schemes":{"BearerAuth":{"list":[]}}}])
+        );
+    }
 }

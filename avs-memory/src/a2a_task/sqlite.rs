@@ -174,7 +174,13 @@ impl A2aTaskStore for SqliteA2aTaskStore {
             tx.commit().await.map_err(db)?;
             return Ok(AcceptResult::ExistingTask(updated));
         }
-        sqlx::query("INSERT INTO a2a_tasks(principal,task_id,context_id,session_id,state,immutable_input,messages,checkpoint_id,checkpoint,pending_request,artifacts,execution_claim_id,created_at,updated_at) VALUES(?,?,?,?, 'submitted', ?, ?,NULL,NULL,NULL,'[]',NULL,?,?)").bind(&m.principal).bind(&m.task_id).bind(&m.context_id).bind(&m.session_id).bind(encode(&m.input)?).bind(encode(&vec![m.input.clone()])?).bind(now).bind(now).execute(&mut *tx).await.map_err(db)?;
+        let session_id = if let Some(session_id) = m.session_id.clone() {
+            Some(session_id)
+        } else {
+            sqlx::query_scalar::<_, Option<String>>("SELECT session_id FROM a2a_tasks WHERE principal=? AND context_id=? AND session_id IS NOT NULL ORDER BY created_at DESC LIMIT 1")
+                .bind(&m.principal).bind(&m.context_id).fetch_optional(&mut *tx).await.map_err(db)?.flatten()
+        };
+        sqlx::query("INSERT INTO a2a_tasks(principal,task_id,context_id,session_id,state,immutable_input,messages,checkpoint_id,checkpoint,pending_request,artifacts,execution_claim_id,created_at,updated_at) VALUES(?,?,?,?, 'submitted', ?, ?,NULL,NULL,NULL,'[]',NULL,?,?)").bind(&m.principal).bind(&m.task_id).bind(&m.context_id).bind(session_id).bind(encode(&m.input)?).bind(encode(&vec![m.input.clone()])?).bind(now).bind(now).execute(&mut *tx).await.map_err(db)?;
         sqlx::query("INSERT INTO a2a_message_receipts(principal,message_id,payload_identity,task_id,created_at) VALUES(?,?,?,?,?)").bind(&m.principal).bind(&m.message_id).bind(&m.payload_identity).bind(&m.task_id).bind(now).execute(&mut *tx).await.map_err(db)?;
         let task = sqlx::query("SELECT * FROM a2a_tasks WHERE principal=? AND task_id=?")
             .bind(&m.principal)
@@ -326,10 +332,17 @@ impl A2aTaskStore for SqliteA2aTaskStore {
     }
     async fn list(&self, p: &str, q: TaskListQuery) -> Result<TaskPage, A2aTaskStoreError> {
         let lim = q.limit.clamp(1, 100) as i64;
+        let total_size: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM a2a_tasks WHERE principal=? AND (? IS NULL OR context_id=?) AND (? IS NULL OR state=? OR (?='running' AND state='cancel_requested'))")
+            .bind(p).bind(&q.context_id).bind(&q.context_id).bind(&q.state).bind(&q.state).bind(&q.state)
+            .fetch_one(&self.pool).await.map_err(db)?;
         let rows = if let Some((t, id)) = q.before {
-            sqlx::query("SELECT * FROM a2a_tasks WHERE principal=? AND (created_at,task_id)<(?,?) ORDER BY created_at DESC,task_id DESC LIMIT ?").bind(p).bind(t).bind(id).bind(lim+1).fetch_all(&self.pool).await.map_err(db)?
+            sqlx::query("SELECT * FROM a2a_tasks WHERE principal=? AND (? IS NULL OR context_id=?) AND (? IS NULL OR state=? OR (?='running' AND state='cancel_requested')) AND (updated_at,task_id)<(?,?) ORDER BY updated_at DESC,task_id DESC LIMIT ?")
+                .bind(p).bind(&q.context_id).bind(&q.context_id).bind(&q.state).bind(&q.state).bind(&q.state).bind(t).bind(id).bind(lim+1)
+                .fetch_all(&self.pool).await.map_err(db)?
         } else {
-            sqlx::query("SELECT * FROM a2a_tasks WHERE principal=? ORDER BY created_at DESC,task_id DESC LIMIT ?").bind(p).bind(lim+1).fetch_all(&self.pool).await.map_err(db)?
+            sqlx::query("SELECT * FROM a2a_tasks WHERE principal=? AND (? IS NULL OR context_id=?) AND (? IS NULL OR state=? OR (?='running' AND state='cancel_requested')) ORDER BY updated_at DESC,task_id DESC LIMIT ?")
+                .bind(p).bind(&q.context_id).bind(&q.context_id).bind(&q.state).bind(&q.state).bind(&q.state).bind(lim+1)
+                .fetch_all(&self.pool).await.map_err(db)?
         };
         let mut tasks = rows.into_iter().map(row).collect::<Result<Vec<_>, _>>()?;
         let has_more = tasks.len() > lim as usize;
@@ -337,11 +350,15 @@ impl A2aTaskStore for SqliteA2aTaskStore {
             tasks.pop();
         }
         let next = if has_more {
-            tasks.last().map(|t| (t.created_at, t.task_id.clone()))
+            tasks.last().map(|t| (t.updated_at, t.task_id.clone()))
         } else {
             None
         };
-        Ok(TaskPage { tasks, next })
+        Ok(TaskPage {
+            tasks,
+            next,
+            total_size: total_size as u64,
+        })
     }
     async fn cancel(&self, p: &str, id: &str) -> Result<Option<A2aTask>, A2aTaskStoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;

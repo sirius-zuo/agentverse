@@ -68,6 +68,18 @@ where
     assert_eq!(race_new, 1);
     assert!(race_ids.iter().all(|id| id == &scoped("race-task")));
 
+    // A new task in a caller's existing context inherits its persisted native session.
+    let mut same_context = message(
+        "alice",
+        "context-second",
+        "context-second-body",
+        "context-task",
+    );
+    same_context.context_id = task.context_id.clone();
+    same_context.session_id = None;
+    let context_task = store.accept(same_context).await.unwrap();
+    assert_eq!(context_task.task().session_id, task.session_id);
+
     // Same message identity is idempotent; a changed payload is a conflict.
     assert_eq!(
         store
@@ -99,7 +111,9 @@ where
                 &scoped("alice"),
                 TaskListQuery {
                     limit: 1,
-                    before: None
+                    before: None,
+                    context_id: None,
+                    state: None,
                 }
             )
             .await
@@ -108,6 +122,39 @@ where
             .len(),
         1
     );
+
+    // Protocol WORKING filters include tasks whose cancellation is in flight.
+    store
+        .accept(message("worker", "active", "active-body", "active-task"))
+        .await
+        .unwrap();
+    store
+        .claim_execution(&scoped("worker"), &scoped("active-task"), "worker-claim")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .cancel(&scoped("worker"), &scoped("active-task"))
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "cancel_requested"
+    );
+    let working = store
+        .list(
+            &scoped("worker"),
+            TaskListQuery {
+                limit: 10,
+                before: None,
+                context_id: None,
+                state: Some("running".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(working.tasks.len(), 1);
+    assert_eq!(working.tasks[0].state, "cancel_requested");
 
     // Stable keyset pagination.
     for (id, task_id) in [("m2", "t2"), ("m3", "t3")] {
@@ -122,6 +169,8 @@ where
             TaskListQuery {
                 limit: 2,
                 before: None,
+                context_id: None,
+                state: None,
             },
         )
         .await
@@ -133,6 +182,8 @@ where
             TaskListQuery {
                 limit: 2,
                 before: page1.next,
+                context_id: None,
+                state: None,
             },
         )
         .await

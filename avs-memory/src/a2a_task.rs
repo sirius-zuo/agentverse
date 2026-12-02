@@ -74,11 +74,14 @@ pub struct DecisionClaim {
 pub struct TaskListQuery {
     pub limit: u32,
     pub before: Option<(i64, String)>,
+    pub context_id: Option<String>,
+    pub state: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskPage {
     pub tasks: Vec<A2aTask>,
     pub next: Option<(i64, String)>,
+    pub total_size: u64,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TaskUpdate {

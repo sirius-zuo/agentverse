@@ -1,7 +1,7 @@
 use agentverse::{Config, LlmRunner, PromptRegistry, RunStrategy, StrategyOutcome};
 use agentverse_agent::{A2aConfig, A2aOutputValidator, A2aSkill, Agent};
 use agentverse_hitl::InterruptKind;
-use agentverse_memory::a2a_task::SqliteA2aTaskStore;
+use agentverse_memory::a2a_task::{A2aMessage, A2aTaskStore, DecisionClaim, SqliteA2aTaskStore};
 use agentverse_session::SqliteSessionMemory;
 use agentverse_skill::{SkillConfig, SkillMode};
 use agentverse_tools::ToolRegistry;
@@ -16,6 +16,32 @@ use std::{
     time::Duration,
 };
 use tower::ServiceExt;
+
+struct InterruptTwice {
+    calls: AtomicUsize,
+    kind: InterruptKind,
+}
+#[async_trait]
+impl RunStrategy for InterruptTwice {
+    async fn run(
+        &self,
+        messages: Vec<agentverse::memory::Message>,
+    ) -> Result<StrategyOutcome, agentverse::AgentError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) < 2 {
+            Ok(StrategyOutcome::Interrupted(
+                agentverse::hitl::HitlInterrupt {
+                    approval_id: uuid::Uuid::new_v4(),
+                    kind_json: serde_json::to_string(&self.kind).unwrap(),
+                    history: messages,
+                    pending_calls: vec![],
+                    active_tool_names: vec![],
+                },
+            ))
+        } else {
+            Ok(StrategyOutcome::Done("done after second approval".into()))
+        }
+    }
+}
 
 struct Deterministic;
 #[async_trait]
@@ -511,6 +537,20 @@ async fn typed_approval_is_request_scoped_and_replayed_after_restart() {
         .any(|o| o["id"] == "modify"));
     let context = waiting["result"]["task"]["contextId"].clone();
     let request_id = request["requestId"].clone();
+    let bad_context = rpc(
+        111,
+        "SendMessage",
+        json!({"message":{"messageId":"bad-context","taskId":task,"contextId":"other-context","role":"ROLE_USER","parts":[{"data":{"type":"approval.response","version":1,"requestId":request_id,"optionId":"allow_once"}}]}}),
+    );
+    let (_, bad_context) = call(app.clone(), "POST", "/a2a", Some(bad_context), Some("1.0")).await;
+    assert_eq!(bad_context["error"]["code"], -32602);
+    let bad_version = rpc(
+        112,
+        "SendMessage",
+        json!({"message":{"messageId":"bad-version","taskId":task,"contextId":context,"role":"ROLE_USER","parts":[{"data":{"type":"approval.response","version":2,"requestId":request_id,"optionId":"allow_once"}}]}}),
+    );
+    let (_, bad_version) = call(app.clone(), "POST", "/a2a", Some(bad_version), Some("1.0")).await;
+    assert_eq!(bad_version["error"]["code"], -32602);
     drop(app);
     let app = app_with(&tasks, &sessions, Arc::new(Deterministic), None).await;
     let decision = rpc(
@@ -673,4 +713,259 @@ async fn checkpoint_payload_is_published_and_tool_rejection_or_modification_resu
             "option {option}: {resolved}"
         );
     }
+}
+
+#[tokio::test]
+async fn list_tasks_filters_context_and_state_and_omits_artifacts_by_default() {
+    let app = app().await;
+    for (id, context) in [("list-a", "ctx-a"), ("list-b", "ctx-b")] {
+        let (_, response) = call(app.clone(), "POST", "/a2a", Some(rpc(70, "SendMessage", json!({"message":{"messageId":id,"contextId":context,"role":"ROLE_USER","parts":[{"text":"list me"}]}}))), Some("1.0")).await;
+        assert_eq!(
+            response["result"]["task"]["status"]["state"],
+            "TASK_STATE_COMPLETED"
+        );
+    }
+    let (_, all) = call(
+        app.clone(),
+        "POST",
+        "/a2a",
+        Some(rpc(71, "ListTasks", json!({"pageSize":1}))),
+        Some("1.0"),
+    )
+    .await;
+    assert_eq!(all["result"]["totalSize"], 2);
+    assert!(all["result"]["nextPageToken"].as_str().is_some());
+    assert!(all["result"]["tasks"][0].get("artifacts").is_none());
+    let token = all["result"]["nextPageToken"].as_str().unwrap();
+    let (_, last) = call(
+        app.clone(),
+        "POST",
+        "/a2a",
+        Some(rpc(
+            72,
+            "ListTasks",
+            json!({"pageSize":1,"pageToken":token}),
+        )),
+        Some("1.0"),
+    )
+    .await;
+    assert_eq!(last["result"]["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(last["result"]["nextPageToken"], "");
+
+    let (_, filtered) = call(
+        app.clone(),
+        "POST",
+        "/a2a",
+        Some(rpc(
+            73,
+            "ListTasks",
+            json!({"contextId":"ctx-a","status":"TASK_STATE_COMPLETED","includeArtifacts":true}),
+        )),
+        Some("1.0"),
+    )
+    .await;
+    assert_eq!(filtered["result"]["totalSize"], 1);
+    assert_eq!(filtered["result"]["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        filtered["result"]["tasks"][0]["artifacts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn cancel_input_required_task_returns_canceled_task() {
+    let app = app_with(
+        "sqlite::memory:",
+        "sqlite::memory:",
+        tool_gate_strategy(),
+        None,
+    )
+    .await;
+    let (_, waiting) = call(app.clone(), "POST", "/a2a", Some(rpc(74, "SendMessage", json!({"message":{"messageId":"cancel-gate","role":"ROLE_USER","parts":[{"text":"perform gated action"}]}}))), Some("1.0")).await;
+    assert_eq!(
+        waiting["result"]["task"]["status"]["state"],
+        "TASK_STATE_INPUT_REQUIRED"
+    );
+    let id = waiting["result"]["task"]["id"].clone();
+    let (_, canceled) = call(
+        app,
+        "POST",
+        "/a2a",
+        Some(rpc(75, "CancelTask", json!({"id":id}))),
+        Some("1.0"),
+    )
+    .await;
+    assert_eq!(canceled["result"]["status"]["state"], "TASK_STATE_CANCELED");
+}
+
+#[tokio::test]
+async fn startup_recovers_unclaimed_submission_and_surfaces_claimed_uncertainty() {
+    let dir = tempfile::tempdir().unwrap();
+    let tasks_url = format!("sqlite:{}", dir.path().join("tasks.sqlite").display());
+    let sessions_url = format!("sqlite:{}", dir.path().join("sessions.sqlite").display());
+    let store = SqliteA2aTaskStore::new(&tasks_url).await.unwrap();
+    let message = json!({"messageId":"recover-message","role":"ROLE_USER","contextId":"recover-context","parts":[{"text":"recover me"}]});
+    store
+        .accept(A2aMessage {
+            principal: "local".into(),
+            message_id: "recover-message".into(),
+            payload_identity: "recover-body".into(),
+            task_id: "recover-task".into(),
+            context_id: "recover-context".into(),
+            session_id: None,
+            input: message,
+        })
+        .await
+        .unwrap();
+    let claimed = store.accept(A2aMessage { principal: "local".into(), message_id: "claimed-message".into(), payload_identity: "claimed-body".into(), task_id: "claimed-task".into(), context_id: "claimed-context".into(), session_id: Some(uuid::Uuid::new_v4().to_string()), input: json!({"messageId":"claimed-message","role":"ROLE_USER","parts":[{"text":"possibly ran"}]}) }).await.unwrap();
+    store
+        .claim_execution("local", &claimed.task().task_id, "worker-crashed")
+        .await
+        .unwrap();
+    drop(store);
+
+    let app = app_with(&tasks_url, &sessions_url, Arc::new(Deterministic), None).await;
+    let mut recovered = Value::Null;
+    let mut uncertain = Value::Null;
+    for _ in 0..100 {
+        let (_, r) = call(
+            app.clone(),
+            "POST",
+            "/a2a",
+            Some(rpc(76, "GetTask", json!({"id":"recover-task"}))),
+            Some("1.0"),
+        )
+        .await;
+        recovered = r;
+        let (_, u) = call(
+            app.clone(),
+            "POST",
+            "/a2a",
+            Some(rpc(77, "GetTask", json!({"id":"claimed-task"}))),
+            Some("1.0"),
+        )
+        .await;
+        uncertain = u;
+        if recovered["result"]["status"]["state"] == "TASK_STATE_COMPLETED"
+            && uncertain["result"]["status"]["state"] == "TASK_STATE_FAILED"
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        recovered["result"]["status"]["state"], "TASK_STATE_COMPLETED",
+        "{recovered}"
+    );
+    assert_eq!(
+        uncertain["result"]["status"]["state"], "TASK_STATE_FAILED",
+        "{uncertain}"
+    );
+    assert!(uncertain["result"]["status"]["message"]["parts"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("automatic replay was suppressed"));
+}
+
+#[tokio::test]
+async fn exact_approval_retry_is_acknowledged_after_a_later_gate_opens() {
+    let app = app_with(
+        "sqlite::memory:",
+        "sqlite::memory:",
+        Arc::new(InterruptTwice {
+            calls: AtomicUsize::new(0),
+            kind: InterruptKind::SkillCheckpoint {
+                checkpoint_name: "confirm".into(),
+                payload: json!({"x":1}),
+            },
+        }),
+        None,
+    )
+    .await;
+    let (_, first) = call(app.clone(), "POST", "/a2a", Some(rpc(80, "SendMessage", json!({"message":{"messageId":"twice-start","role":"ROLE_USER","parts":[{"text":"begin"}]}}))), Some("1.0")).await;
+    let task = first["result"]["task"]["id"].as_str().unwrap().to_owned();
+    let context = first["result"]["task"]["contextId"].clone();
+    let first_request = first["result"]["task"]["status"]["message"]["parts"][1]["data"].clone();
+    let original = rpc(
+        81,
+        "SendMessage",
+        json!({"message":{"messageId":"twice-decision","taskId":task,"contextId":context,"role":"ROLE_USER","parts":[{"data":{"type":"approval.response","version":1,"requestId":first_request["requestId"],"optionId":"allow_once"}}]}}),
+    );
+    let (_, second) = call(
+        app.clone(),
+        "POST",
+        "/a2a",
+        Some(original.clone()),
+        Some("1.0"),
+    )
+    .await;
+    assert_eq!(
+        second["result"]["task"]["status"]["state"],
+        "TASK_STATE_INPUT_REQUIRED"
+    );
+    let second_request_id =
+        second["result"]["task"]["status"]["message"]["parts"][1]["data"]["requestId"].clone();
+    assert_ne!(second_request_id, first_request["requestId"]);
+    let (_, replay) = call(app, "POST", "/a2a", Some(original), Some("1.0")).await;
+    assert_eq!(
+        replay["result"]["task"]["status"]["state"],
+        "TASK_STATE_INPUT_REQUIRED"
+    );
+    assert_eq!(
+        replay["result"]["task"]["status"]["message"]["parts"][1]["data"]["requestId"],
+        second_request_id
+    );
+}
+
+#[tokio::test]
+async fn startup_resumes_a_committed_approval_receipt_before_scheduling() {
+    let dir = tempfile::tempdir().unwrap();
+    let tasks_url = format!("sqlite:{}", dir.path().join("tasks.sqlite").display());
+    let sessions_url = format!("sqlite:{}", dir.path().join("sessions.sqlite").display());
+    let app = app_with(&tasks_url, &sessions_url, tool_gate_strategy(), None).await;
+    let (_, waiting) = call(app.clone(), "POST", "/a2a", Some(rpc(82, "SendMessage", json!({"message":{"messageId":"receipt-start","role":"ROLE_USER","parts":[{"text":"begin gated work"}]}}))), Some("1.0")).await;
+    let task_id = waiting["result"]["task"]["id"].as_str().unwrap().to_owned();
+    let context_id = waiting["result"]["task"]["contextId"].clone();
+    let request_id = waiting["result"]["task"]["status"]["message"]["parts"][1]["data"]
+        ["requestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drop(app);
+    let store = SqliteA2aTaskStore::new(&tasks_url).await.unwrap();
+    let response = json!({"type":"approval.response","version":1,"requestId":request_id,"optionId":"allow_once"});
+    let claim = DecisionClaim {
+        principal: "local".into(),
+        task_id: task_id.clone(),
+        request_id,
+        message_id: "committed-before-schedule".into(),
+        payload_identity: "canonical-test-payload".into(),
+        decision: json!({"message":{"messageId":"committed-before-schedule","taskId":task_id,"contextId":context_id,"role":"ROLE_USER","parts":[{"data":response}]},"approvalResponse":response,"decision":{"Approved":null}}),
+    };
+    assert!(store.claim_decision(claim).await.unwrap().is_claimed());
+    drop(store);
+    let app = app_with(&tasks_url, &sessions_url, Arc::new(Deterministic), None).await;
+    let mut task = Value::Null;
+    for _ in 0..100 {
+        let (_, response) = call(
+            app.clone(),
+            "POST",
+            "/a2a",
+            Some(rpc(83, "GetTask", json!({"id":task_id}))),
+            Some("1.0"),
+        )
+        .await;
+        task = response;
+        if task["result"]["status"]["state"] == "TASK_STATE_COMPLETED" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        task["result"]["status"]["state"], "TASK_STATE_COMPLETED",
+        "{task}"
+    );
 }
