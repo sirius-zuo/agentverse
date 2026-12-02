@@ -3,6 +3,7 @@ use agentverse_agent::{A2aConfig, A2aOutputValidator, A2aSkill, Agent};
 use agentverse_hitl::InterruptKind;
 use agentverse_memory::a2a_task::{A2aMessage, A2aTaskStore, DecisionClaim, SqliteA2aTaskStore};
 use agentverse_session::SqliteSessionMemory;
+use agentverse_session::{InterruptedState, SessionMemory};
 use agentverse_skill::{SkillConfig, SkillMode};
 use agentverse_tools::ToolRegistry;
 use async_trait::async_trait;
@@ -91,6 +92,18 @@ impl RunStrategy for InterruptOnce {
         } else {
             Ok(StrategyOutcome::Done("resumed after approval".into()))
         }
+    }
+}
+
+struct CountingDone(Arc<AtomicUsize>);
+#[async_trait]
+impl RunStrategy for CountingDone {
+    async fn run(
+        &self,
+        _messages: Vec<agentverse::memory::Message>,
+    ) -> Result<StrategyOutcome, agentverse::AgentError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(StrategyOutcome::Done("resumed once".into()))
     }
 }
 
@@ -514,7 +527,7 @@ async fn typed_approval_is_request_scoped_and_replayed_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let tasks = format!("sqlite:{}", dir.path().join("tasks.sqlite").display());
     let sessions = format!("sqlite:{}", dir.path().join("sessions.sqlite").display());
-    let app = app_with(&tasks, &sessions, tool_gate_strategy(), None).await;
+    let app = app_with(&tasks, &sessions, tool_gate_strategy(), Some(3600)).await;
     let (_,waiting)=call(app.clone(),"POST","/a2a",Some(rpc(10,"SendMessage",json!({"message":{"messageId":"gate-start","role":"ROLE_USER","parts":[{"text":"perform gated action"}]}}))),Some("1.0")).await;
     let task = waiting["result"]["task"]["id"].as_str().unwrap().to_owned();
     let request = waiting["result"]["task"]["status"]["message"]["parts"][1]["data"].clone();
@@ -535,6 +548,48 @@ async fn typed_approval_is_request_scoped_and_replayed_after_restart() {
         .unwrap()
         .iter()
         .any(|o| o["id"] == "modify"));
+    let persisted_task = SqliteA2aTaskStore::new(&tasks)
+        .await
+        .unwrap()
+        .get("local", &task)
+        .await
+        .unwrap()
+        .unwrap();
+    let session_id = uuid::Uuid::parse_str(persisted_task.session_id.as_deref().unwrap()).unwrap();
+    let sessions_store = SqliteSessionMemory::new(&sessions).await.unwrap();
+    let native_json = sessions_store
+        .get_interrupted_state(session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !sessions_store
+            .set_interrupted_state_if_empty(session_id, "replacement")
+            .await
+            .unwrap(),
+        "a pending native approval cannot be replaced by another A2A claim"
+    );
+    assert_eq!(
+        sessions_store
+            .get_interrupted_state(session_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(native_json.as_str()),
+    );
+    let native: InterruptedState = serde_json::from_str(&native_json).unwrap();
+    let (claim_principal, claim_task_id, claim_id, claim_expiry, _) = native
+        .a2a_execution_claim()
+        .expect("native prompt is claim-bound");
+    assert_eq!(claim_principal, persisted_task.principal);
+    assert_eq!(claim_task_id, persisted_task.task_id);
+    assert!(uuid::Uuid::parse_str(claim_id).is_ok());
+    assert_eq!(persisted_task.state, "input_required");
+    assert_eq!(
+        native.approval_id_str(),
+        request["requestId"].as_str().unwrap()
+    );
+    assert_eq!(claim_expiry, request["expiresAt"].as_str());
     let context = waiting["result"]["task"]["contextId"].clone();
     let request_id = request["requestId"].clone();
     let bad_context = rpc(
@@ -868,6 +923,246 @@ async fn startup_recovers_unclaimed_submission_and_surfaces_claimed_uncertainty(
         .as_str()
         .unwrap()
         .contains("automatic replay was suppressed"));
+}
+
+#[tokio::test]
+async fn startup_recovers_native_interrupt_only_for_matching_execution_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let tasks_url = format!("sqlite:{}", dir.path().join("tasks.sqlite").display());
+    let sessions_url = format!("sqlite:{}", dir.path().join("sessions.sqlite").display());
+    let sessions = SqliteSessionMemory::new(&sessions_url).await.unwrap();
+    let session = sessions.create("local").await.unwrap();
+    let phase_session = sessions.create("local").await.unwrap();
+    let tasks = SqliteA2aTaskStore::new(&tasks_url).await.unwrap();
+    let kind = InterruptKind::ToolApproval {
+        tool_name: "demo_tool".into(),
+        args: json!({"path":"report.txt"}),
+    };
+    let approval_id = uuid::Uuid::new_v4();
+    let exact_claim = "claim-for-this-task";
+    let unrelated_claim = "claim-for-another-task";
+    let interrupted = |claim_id: &str, task_id: &str| {
+        serde_json::to_string(&json!({
+            "A2aExecution": {
+                "claim_id": claim_id,
+                "principal": "local",
+                "task_id": task_id,
+                "decision_ttl_seconds": null,
+                "expires_at": "2030-01-01T00:00:00+00:00",
+                "interrupt": {
+                    "PendingToolCall": {
+                        "approval_id": approval_id.to_string(),
+                        "kind_json": serde_json::to_string(&kind).unwrap(),
+                        "history_json": "[]",
+                        "pending_calls_json": "[]",
+                        "active_tool_names": [],
+                        "skill_context_json": null,
+                    },
+                },
+            },
+        }))
+        .unwrap()
+    };
+    sessions
+        .set_interrupted_state(
+            session.id,
+            Some(&interrupted(exact_claim, "checkpoint-task")),
+        )
+        .await
+        .unwrap();
+    let phase_claim = "claim-for-phase-task";
+    let phase_approval_id = uuid::Uuid::new_v4();
+    let phase_state = json!({
+        "A2aExecution": {
+            "principal": "local",
+            "task_id": "phase-task",
+            "claim_id": phase_claim,
+            "decision_ttl_seconds": null,
+            "expires_at": "2030-01-02T00:00:00+00:00",
+            "interrupt": {
+                "PendingPhaseGate": {
+                    "approval_id": phase_approval_id.to_string(),
+                    "transition_json": serde_json::to_string(&json!({
+                        "next_skill": "skill-b",
+                        "summary": "phase summary",
+                        "deliverable": "phase deliverable",
+                    })).unwrap(),
+                },
+            },
+        },
+    });
+    sessions
+        .set_interrupted_state(phase_session.id, Some(&phase_state.to_string()))
+        .await
+        .unwrap();
+
+    let make_task = |task_id: &str, context_id: &str, session_id: Option<String>| A2aMessage {
+        principal: "local".into(),
+        message_id: format!("message-{task_id}"),
+        payload_identity: format!("body-{task_id}"),
+        task_id: task_id.into(),
+        context_id: context_id.into(),
+        session_id,
+        input: json!({"messageId":format!("message-{task_id}"),"role":"ROLE_USER","parts":[{"text":"run gated action"}]}),
+    };
+    let exact = tasks
+        .accept(make_task(
+            "checkpoint-task",
+            "checkpoint-context",
+            Some(session.id.to_string()),
+        ))
+        .await
+        .unwrap();
+    tasks
+        .claim_execution("local", &exact.task().task_id, exact_claim)
+        .await
+        .unwrap();
+    let unrelated = tasks
+        .accept(make_task(
+            "unrelated-task",
+            "unrelated-context",
+            Some(session.id.to_string()),
+        ))
+        .await
+        .unwrap();
+    tasks
+        .claim_execution("local", &unrelated.task().task_id, unrelated_claim)
+        .await
+        .unwrap();
+    let missing = tasks
+        .accept(make_task("missing-task", "missing-context", None))
+        .await
+        .unwrap();
+    tasks
+        .claim_execution("local", &missing.task().task_id, "missing-claim")
+        .await
+        .unwrap();
+    let phase = tasks
+        .accept(make_task(
+            "phase-task",
+            "phase-context",
+            Some(phase_session.id.to_string()),
+        ))
+        .await
+        .unwrap();
+    tasks
+        .claim_execution("local", &phase.task().task_id, phase_claim)
+        .await
+        .unwrap();
+    drop(sessions);
+    drop(tasks);
+
+    let resume_calls = Arc::new(AtomicUsize::new(0));
+    let app = app_with(
+        &tasks_url,
+        &sessions_url,
+        Arc::new(CountingDone(resume_calls.clone())),
+        None,
+    )
+    .await;
+    let mut recovered = Value::Null;
+    for _ in 0..100 {
+        let (_, response) = call(
+            app.clone(),
+            "POST",
+            "/a2a",
+            Some(rpc(760, "GetTask", json!({"id":"checkpoint-task"}))),
+            Some("1.0"),
+        )
+        .await;
+        recovered = response;
+        if recovered["result"]["status"]["state"] == "TASK_STATE_INPUT_REQUIRED" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        recovered["result"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED",
+        "{recovered}"
+    );
+    let gate = recovered["result"]["status"]["message"]["parts"][1]["data"].clone();
+    assert_eq!(gate["action"], "tool_approval");
+    assert_eq!(gate["prompt"], "Approve tool action: demo_tool");
+    assert_eq!(
+        gate["details"],
+        json!({"toolName":"demo_tool","arguments":{"path":"report.txt"}})
+    );
+    assert_eq!(gate["options"][0]["id"], "allow_once");
+    assert_eq!(gate["options"][1]["id"], "reject");
+    assert_eq!(gate["options"][2]["id"], "modify");
+    assert_eq!(gate["expiresAt"], "2030-01-01T00:00:00+00:00");
+    let context = recovered["result"]["contextId"].as_str().unwrap();
+    let decision = rpc(
+        761,
+        "SendMessage",
+        json!({"message":{"messageId":"resume-checkpoint","taskId":"checkpoint-task","contextId":context,"role":"ROLE_USER","parts":[{"data":{"type":"approval.response","version":1,"requestId":gate["requestId"],"optionId":"allow_once"}}]}}),
+    );
+    let (_, completed) = call(
+        app.clone(),
+        "POST",
+        "/a2a",
+        Some(decision.clone()),
+        Some("1.0"),
+    )
+    .await;
+    assert_eq!(
+        completed["result"]["task"]["status"]["state"], "TASK_STATE_COMPLETED",
+        "{completed}"
+    );
+    let (_, replayed) = call(app.clone(), "POST", "/a2a", Some(decision), Some("1.0")).await;
+    assert_eq!(
+        replayed["result"]["task"]["status"]["state"], "TASK_STATE_COMPLETED",
+        "{replayed}"
+    );
+    assert_eq!(
+        resume_calls.load(Ordering::SeqCst),
+        1,
+        "receipt replay must not resume twice"
+    );
+    let (_, phase_response) = call(
+        app.clone(),
+        "POST",
+        "/a2a",
+        Some(rpc(763, "GetTask", json!({"id":"phase-task"}))),
+        Some("1.0"),
+    )
+    .await;
+    assert_eq!(
+        phase_response["result"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED",
+        "{phase_response}"
+    );
+    let phase_gate = phase_response["result"]["status"]["message"]["parts"][1]["data"].clone();
+    assert_eq!(phase_gate["action"], "phase_gate");
+    assert_eq!(phase_gate["prompt"], "Approve transition to skill skill-b?");
+    assert_eq!(phase_gate["details"]["toSkill"], "skill-b");
+    assert_eq!(phase_gate["options"][0]["id"], "allow_once");
+    assert_eq!(phase_gate["options"][1]["id"], "reject");
+    assert_eq!(phase_gate["expiresAt"], "2030-01-02T00:00:00+00:00");
+
+    for (task_id, reason) in [
+        ("unrelated-task", "execution claim does not match"),
+        ("missing-task", "no native session ID"),
+    ] {
+        let (_, response) = call(
+            app.clone(),
+            "POST",
+            "/a2a",
+            Some(rpc(762, "GetTask", json!({"id":task_id}))),
+            Some("1.0"),
+        )
+        .await;
+        assert_eq!(
+            response["result"]["status"]["state"], "TASK_STATE_FAILED",
+            "{response}"
+        );
+        assert!(
+            response["result"]["status"]["message"]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(reason),
+            "{response}"
+        );
+    }
 }
 
 #[tokio::test]

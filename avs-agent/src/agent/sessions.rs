@@ -21,6 +21,18 @@ impl Agent {
         Ok(self.sessions.create_session(user_id).await?)
     }
 
+    #[cfg(feature = "http")]
+    pub(crate) async fn a2a_interrupted_state(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<agentverse_memory::session::InterruptedState>, AgentError> {
+        self.sessions
+            .get_interrupted_state(session_id)
+            .await?
+            .map(|json| serde_json::from_str(&json).map_err(AgentError::from))
+            .transpose()
+    }
+
     pub async fn get_session(
         &self,
         user_id: &str,

@@ -2,6 +2,7 @@ use super::types::{Session, SessionId, SessionStatus};
 use agentverse::memory::Message;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionMemoryError {
@@ -9,6 +10,57 @@ pub enum SessionMemoryError {
     Database(String),
     #[error("session not found: {0}")]
     NotFound(SessionId),
+}
+
+#[derive(Debug, Clone)]
+pub struct A2aExecutionContext {
+    pub session_id: SessionId,
+    pub principal: String,
+    pub task_id: String,
+    pub claim_id: String,
+    pub decision_ttl_seconds: Option<u64>,
+}
+
+tokio::task_local! {
+    static A2A_EXECUTION_CONTEXT: A2aExecutionContext;
+}
+
+pub async fn with_a2a_execution<T>(
+    context: A2aExecutionContext,
+    future: impl Future<Output = T>,
+) -> T {
+    A2A_EXECUTION_CONTEXT.scope(context, future).await
+}
+
+/// Serialize the native interrupt together with the current execution identity.
+/// Returns None outside a claimed A2A execution; the caller can then use its
+/// normal session write path.
+pub fn wrap_a2a_execution_state(
+    session_id: SessionId,
+    state_json: &str,
+) -> Result<Option<String>, serde_json::Error> {
+    let context = A2A_EXECUTION_CONTEXT
+        .try_with(|context| (context.session_id == session_id).then(|| context.clone()))
+        .ok()
+        .flatten();
+    let Some(context) = context else {
+        return Ok(None);
+    };
+    let interrupt = serde_json::from_str(state_json)?;
+    let expires_at = context.decision_ttl_seconds.map(|ttl| {
+        let expiry =
+            chrono::Utc::now() + chrono::Duration::seconds(ttl.min(i64::MAX as u64) as i64);
+        expiry.to_rfc3339()
+    });
+    let wrapped = InterruptedState::A2aExecution {
+        principal: context.principal,
+        task_id: context.task_id,
+        claim_id: context.claim_id,
+        decision_ttl_seconds: context.decision_ttl_seconds,
+        expires_at,
+        interrupt: Box::new(interrupt),
+    };
+    serde_json::to_string(&wrapped).map(Some)
 }
 
 #[async_trait]
@@ -167,6 +219,20 @@ pub trait SessionMemory: Send + Sync {
     ) -> Result<Option<String>, SessionMemoryError> {
         Ok(None)
     }
+
+    /// Atomically stores the first interrupted state for a session.
+    /// Implementations used for A2A execution must override this with a
+    /// conditional write; the default refuses to claim that a non-atomic
+    /// read-then-write is safe.
+    async fn set_interrupted_state_if_empty(
+        &self,
+        _session_id: SessionId,
+        _state_json: &str,
+    ) -> Result<bool, SessionMemoryError> {
+        Err(SessionMemoryError::Database(
+            "atomic interrupted-state insertion is not supported by this session store".into(),
+        ))
+    }
 }
 
 /// Serialised state stored when a session is suspended awaiting HITL approval.
@@ -192,6 +258,17 @@ pub enum InterruptedState {
         active_tool_names: Vec<String>,
         skill_context_json: Option<String>,
     },
+    /// Wraps a native interrupt committed during a particular A2A execution.
+    A2aExecution {
+        principal: String,
+        task_id: String,
+        claim_id: String,
+        #[serde(default)]
+        decision_ttl_seconds: Option<u64>,
+        #[serde(default)]
+        expires_at: Option<String>,
+        interrupt: Box<InterruptedState>,
+    },
 }
 
 impl InterruptedState {
@@ -200,6 +277,34 @@ impl InterruptedState {
             Self::PendingToolCall { approval_id, .. } => approval_id,
             Self::PendingPhaseGate { approval_id, .. } => approval_id,
             Self::PendingCheckpoint { approval_id, .. } => approval_id,
+            Self::A2aExecution { interrupt, .. } => interrupt.approval_id_str(),
+        }
+    }
+
+    pub fn a2a_execution_claim(&self) -> Option<(&str, &str, &str, Option<&str>, Option<u64>)> {
+        match self {
+            Self::A2aExecution {
+                principal,
+                task_id,
+                claim_id,
+                decision_ttl_seconds,
+                expires_at,
+                ..
+            } => Some((
+                principal,
+                task_id,
+                claim_id,
+                expires_at.as_deref(),
+                *decision_ttl_seconds,
+            )),
+            _ => None,
+        }
+    }
+
+    pub fn into_native_interrupt(self) -> Self {
+        match self {
+            Self::A2aExecution { interrupt, .. } => *interrupt,
+            state => state,
         }
     }
 }

@@ -82,6 +82,7 @@ impl Agent {
                 session_id,
             )))?;
         let state: InterruptedState = serde_json::from_str(&state_json)?;
+        let state = state.into_native_interrupt();
 
         // Validate the caller is resolving the correct approval.
         if state.approval_id_str() != approval_id.to_string() {
@@ -112,6 +113,9 @@ impl Agent {
                 Some(Self::parse_resume_payload(history_json, "[]")?)
             }
             InterruptedState::PendingPhaseGate { .. } => None,
+            InterruptedState::A2aExecution { .. } => {
+                unreachable!("execution wrapper was already removed")
+            }
         };
 
         self.sessions
@@ -248,6 +252,9 @@ impl Agent {
                 (active_tool_names, skill_context_json)
             }
             InterruptedState::PendingPhaseGate { .. } => unreachable!(),
+            InterruptedState::A2aExecution { .. } => {
+                unreachable!("execution wrapper was already removed")
+            }
         };
 
         let execution_tools = if self.strategy_router.is_some() {

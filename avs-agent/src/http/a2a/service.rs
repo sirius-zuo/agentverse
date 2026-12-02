@@ -5,6 +5,7 @@ use agentverse_memory::a2a_task::{
     A2aMessage, A2aTask, A2aTaskStore, A2aTaskStoreError, ClaimResult, DecisionClaim,
     TaskListQuery, TaskUpdate,
 };
+use agentverse_memory::session::{with_a2a_execution, A2aExecutionContext, InterruptedState};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -661,36 +662,47 @@ async fn run_task(
     {
         return Ok(());
     }
-    let output = match decision {
-        Some((request, decision)) => state.agent.resume(principal, sid, request, decision).await,
-        None => state.agent.invoke(principal, sid, &input).await,
-    };
-    let output = match output {
-        Ok(AgentOutput::Done(text)) => match state.agent.advance_phase(principal, sid, &text).await
-        {
-            Ok(Some(crate::PhaseAdvanceResult::Pending { approval_id })) => {
-                let transition = crate::parse_phase_transition(&text)
-                    .expect("a pending phase gate must have a parsed transition");
-                let from_skill = state
-                    .agent
-                    .active_skill_id(sid)
-                    .await
-                    .map_err(|e| RpcError::new(-32603, e.to_string()))?
-                    .unwrap_or_default();
-                Ok(AgentOutput::Interrupted {
-                    approval_id,
-                    kind: InterruptKind::PhaseGate {
-                        from_skill,
-                        to_skill: transition.next_skill,
-                        deliverable: transition.deliverable,
-                    },
-                })
-            }
-            Ok(_) => Ok(AgentOutput::Done(text)),
-            Err(error) => Err(error),
+    let output = with_a2a_execution(
+        A2aExecutionContext {
+            session_id: sid,
+            principal: principal.to_owned(),
+            task_id: task_id.to_owned(),
+            claim_id: claim_id.clone(),
+            decision_ttl_seconds: state.service.config.decision_ttl_seconds,
         },
-        other => other,
-    };
+        async {
+            let output = match decision {
+                Some((request, decision)) => {
+                    state.agent.resume(principal, sid, request, decision).await
+                }
+                None => state.agent.invoke(principal, sid, &input).await,
+            };
+            match output {
+                Ok(AgentOutput::Done(text)) => {
+                    match state.agent.advance_phase(principal, sid, &text).await {
+                        Ok(Some(crate::PhaseAdvanceResult::Pending { approval_id })) => {
+                            let transition = crate::parse_phase_transition(&text)
+                                .expect("a pending phase gate must have a parsed transition");
+                            let from_skill =
+                                state.agent.active_skill_id(sid).await?.unwrap_or_default();
+                            Ok(AgentOutput::Interrupted {
+                                approval_id,
+                                kind: InterruptKind::PhaseGate {
+                                    from_skill,
+                                    to_skill: transition.next_skill,
+                                    deliverable: transition.deliverable,
+                                },
+                            })
+                        }
+                        Ok(_) => Ok(AgentOutput::Done(text)),
+                        Err(error) => Err(error),
+                    }
+                }
+                other => other,
+            }
+        },
+    )
+    .await;
     let (next_state, pending, checkpoint, artifacts, checkpoint_id) = match output {
         Err(error) => (
             "failed",
@@ -754,20 +766,35 @@ async fn run_task(
             None,
         ),
         Ok(AgentOutput::Interrupted { approval_id, kind }) => {
-            let (action, details, options, prompt) = interrupt_info(&kind);
-            let mut request = json!({"type":"approval.request","version":1,"requestId":approval_id.to_string(),"kind":action,"action":action,"prompt":prompt,"details":details,"options":options});
-            if let Some(ttl) = state.service.config.decision_ttl_seconds {
-                let expiry =
-                    chrono::Utc::now() + chrono::Duration::seconds(ttl.min(i64::MAX as u64) as i64);
-                request["expiresAt"] = json!(expiry.to_rfc3339());
-            }
-            let checkpoint = json!({"approvalId":approval_id,"kind":kind});
+            let native_claim = state
+                .agent
+                .a2a_interrupted_state(sid)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|native| {
+                    let (claim_principal, claim_task_id, native_claim_id, expires_at, _) =
+                        native.a2a_execution_claim()?;
+                    (claim_principal == principal
+                        && claim_task_id == task_id
+                        && native_claim_id == claim_id)
+                        .then(|| expires_at.map(str::to_owned))
+                });
+            let expires_at = match native_claim {
+                Some(expires_at) => expires_at,
+                None => state.service.config.decision_ttl_seconds.map(|ttl| {
+                    let expiry = chrono::Utc::now()
+                        + chrono::Duration::seconds(ttl.min(i64::MAX as u64) as i64);
+                    expiry.to_rfc3339()
+                }),
+            };
+            let update = pending_approval_update(approval_id, &kind, expires_at.as_deref());
             (
                 "input_required",
-                Some(request),
-                Some(checkpoint),
-                Vec::new(),
-                Some(approval_id.to_string()),
+                update.pending_request,
+                update.checkpoint,
+                update.artifacts.unwrap_or_default(),
+                update.checkpoint_id,
             )
         }
     };
@@ -825,6 +852,66 @@ async fn run_task(
     }
     let _ = context_id;
     Ok(())
+}
+
+fn pending_approval_update(
+    approval_id: Uuid,
+    kind: &InterruptKind,
+    expires_at: Option<&str>,
+) -> TaskUpdate {
+    let (action, details, options, prompt) = interrupt_info(kind);
+    let mut request = json!({"type":"approval.request","version":1,"requestId":approval_id.to_string(),"kind":action,"action":action,"prompt":prompt,"details":details,"options":options});
+    if let Some(expires_at) = expires_at {
+        request["expiresAt"] = json!(expires_at);
+    }
+    TaskUpdate {
+        state: Some("input_required".into()),
+        checkpoint_id: Some(approval_id.to_string()),
+        checkpoint: Some(json!({"approvalId":approval_id,"kind":kind})),
+        pending_request: Some(request),
+        artifacts: Some(Vec::new()),
+        ..Default::default()
+    }
+}
+
+fn recovered_native_approval(
+    task: &A2aTask,
+    state: &InterruptedState,
+    from_skill: &str,
+) -> Result<(Uuid, InterruptKind, Option<String>), &'static str> {
+    let Some(expected_claim_id) = task.execution_claim_id.as_deref() else {
+        return Err("task has no durable execution claim");
+    };
+    let Some((principal, task_id, claim_id, expires_at, _ttl_seconds)) =
+        state.a2a_execution_claim()
+    else {
+        return Err("native approval checkpoint has no A2A execution identity");
+    };
+    if principal != task.principal || task_id != task.task_id || claim_id != expected_claim_id {
+        return Err("native approval execution claim does not match the A2A task");
+    }
+    let expires_at = expires_at.map(str::to_owned);
+    let native = state.clone().into_native_interrupt();
+    let approval_id = Uuid::parse_str(native.approval_id_str())
+        .map_err(|_| "native approval checkpoint has an invalid approval ID")?;
+    let kind = match native {
+        InterruptedState::PendingToolCall { kind_json, .. }
+        | InterruptedState::PendingCheckpoint { kind_json, .. } => serde_json::from_str(&kind_json)
+            .map_err(|_| "native approval checkpoint has an invalid interrupt kind")?,
+        InterruptedState::PendingPhaseGate {
+            transition_json, ..
+        } => {
+            let transition: crate::PhaseTransition = serde_json::from_str(&transition_json)
+                .map_err(|_| "native phase gate has an invalid transition")?;
+            InterruptKind::PhaseGate {
+                from_skill: from_skill.to_owned(),
+                to_skill: transition.next_skill,
+                deliverable: transition.deliverable,
+            }
+        }
+        InterruptedState::A2aExecution { .. } => unreachable!(),
+    };
+    Ok((approval_id, kind, expires_at))
 }
 
 fn interrupt_info(kind: &InterruptKind) -> (&'static str, Value, Vec<Value>, String) {
@@ -1022,13 +1109,42 @@ async fn recover_tasks(state: A2aState, started_at: i64) {
                     continue;
                 }
                 if task.state == "running" && task.execution_claim_id.is_some() {
-                    let update = TaskUpdate {
-                        state: Some("failed".into()),
-                        checkpoint: Some(
-                            json!({"uncertain":true,"error":"worker stopped after execution was claimed; native effects may have occurred, so automatic replay was suppressed"}),
-                        ),
-                        clear_pending_request: true,
-                        ..Default::default()
+                    let recovery = async {
+                        let session_id = task
+                            .session_id
+                            .as_deref()
+                            .ok_or("claimed A2A task has no native session ID")?;
+                        let session_id = Uuid::parse_str(session_id)
+                            .map_err(|_| "claimed A2A task has an invalid native session ID")?;
+                        let native = state
+                            .agent
+                            .a2a_interrupted_state(session_id)
+                            .await
+                            .map_err(|_| "native approval checkpoint could not be read")?
+                            .ok_or("no correlated native approval checkpoint")?;
+                        let from_skill = state
+                            .agent
+                            .active_skill_id(session_id)
+                            .await
+                            .map_err(|_| "native phase context could not be read")?
+                            .unwrap_or_default();
+                        recovered_native_approval(&task, &native, &from_skill)
+                    }
+                    .await;
+                    let update = match recovery {
+                        Ok((approval_id, kind, expires_at)) => {
+                            pending_approval_update(approval_id, &kind, expires_at.as_deref())
+                        }
+                        Err(reason) => TaskUpdate {
+                            state: Some("failed".into()),
+                            checkpoint: Some(json!({
+                                "uncertain": true,
+                                "error": format!("worker stopped after execution was claimed; native effects may have occurred, so automatic replay was suppressed ({reason})"),
+                                "reason": reason,
+                            })),
+                            clear_pending_request: true,
+                            ..Default::default()
+                        },
                     };
                     if let Err(error) = state
                         .service
@@ -1036,7 +1152,7 @@ async fn recover_tasks(state: A2aState, started_at: i64) {
                         .update(&principal, &task.task_id, Some("running"), None, update)
                         .await
                     {
-                        tracing::error!(%error, task_id = %task.task_id, "Could not persist A2A execution uncertainty");
+                        tracing::error!(%error, task_id = %task.task_id, "Could not persist A2A execution recovery state");
                     }
                     continue;
                 }
