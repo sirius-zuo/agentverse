@@ -223,8 +223,10 @@ where
             .session_id,
         None
     );
-    let mut attach_session = TaskUpdate::default();
-    attach_session.session_id = Some(scoped("created-session"));
+    let attach_session = TaskUpdate {
+        session_id: Some(scoped("created-session")),
+        ..Default::default()
+    };
     assert!(store
         .update(
             &scoped("alice"),
@@ -246,9 +248,11 @@ where
     );
 
     // A distinct text follow-up is durably attached to the same task and resumes its gate.
-    let mut text_gate = TaskUpdate::default();
-    text_gate.state = Some("input_required".into());
-    text_gate.pending_request = Some(json!({"requestId":scoped("text-gate")}));
+    let text_gate = TaskUpdate {
+        state: Some("input_required".into()),
+        pending_request: Some(json!({"requestId":scoped("text-gate")})),
+        ..Default::default()
+    };
     store
         .update(
             &scoped("alice"),
@@ -270,9 +274,11 @@ where
 
     // Exactly one decision claim can resume a pending request; identical retries
     // report the recorded decision and cannot execute again.
-    let mut task_update = TaskUpdate::default();
-    task_update.state = Some("input_required".into());
-    task_update.pending_request = Some(json!({"requestId":scoped("r1")}));
+    let task_update = TaskUpdate {
+        state: Some("input_required".into()),
+        pending_request: Some(json!({"requestId":scoped("r1")})),
+        ..Default::default()
+    };
     store
         .update(&scoped("alice"), &scoped("t1"), None, None, task_update)
         .await
@@ -400,12 +406,14 @@ where
     assert_eq!(claimed.state, "running");
 
     // Persist a checkpoint before publishing its corresponding task state, then reopen.
-    let mut checkpoint_update = TaskUpdate::default();
-    checkpoint_update.state = Some("input_required".into());
-    checkpoint_update.checkpoint_id = Some(scoped("checkpoint-1"));
-    checkpoint_update.checkpoint = Some(json!({"step":3}));
-    checkpoint_update.artifacts = Some(vec![json!({"name":"result.txt"})]);
-    checkpoint_update.pending_request = Some(json!({"requestId":scoped("gate-2")}));
+    let checkpoint_update = TaskUpdate {
+        state: Some("input_required".into()),
+        checkpoint_id: Some(scoped("checkpoint-1")),
+        checkpoint: Some(json!({"step":3})),
+        artifacts: Some(vec![json!({"name":"result.txt"})]),
+        pending_request: Some(json!({"requestId":scoped("gate-2")})),
+        ..Default::default()
+    };
     assert!(reopened_after_claim
         .update(
             &scoped("alice"),
