@@ -57,6 +57,8 @@ your binary
 
 ## Quick Start
 
+Build a Rust agent from an empty Cargo project, give it a word-count tool, and test a two-turn conversation in [Creating a Custom Agent](DEVELOPMENT.md#creating-a-custom-agent).
+
 ### Prerequisites
 
 - Rust 1.75+
@@ -134,22 +136,25 @@ Sessions persist per-user conversation history in SQLite by default.
 
 ```bash
 # Create a session
-curl -X POST http://localhost:3000/sessions \
+curl -X POST http://localhost:3000/v1/sessions \
   -H "Content-Type: application/json" \
   -d '{"user_id":"alice"}'
 # → {"session_id":"<uuid>"}
 
+# Use the session_id returned above
+session_id="paste-the-returned-uuid-here"
+
 # Send a message
-curl -X POST http://localhost:3000/sessions/<session_id>/messages \
+curl -X POST "http://localhost:3000/v1/sessions/$session_id/messages" \
   -H "Content-Type: application/json" \
   -d '{"user_id":"alice","message":"Remember that my favorite color is green."}'
-# → {"session_id":"<uuid>","reply":"..."}
+# → {"session_id":"<uuid>","reply":{"Done":"..."}}
 
 # Get session metadata
-curl 'http://localhost:3000/sessions/<session_id>?user_id=alice'
+curl "http://localhost:3000/v1/sessions/$session_id?user_id=alice"
 
 # End a session
-curl -X DELETE http://localhost:3000/sessions/<session_id> \
+curl -X DELETE "http://localhost:3000/v1/sessions/$session_id" \
   -H "Content-Type: application/json" \
   -d '{"user_id":"alice"}'
 ```

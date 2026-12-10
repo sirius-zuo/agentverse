@@ -80,7 +80,7 @@ AgentVerse/
 | **CleanupConfig** | `agentverse-agent` (`workers` module) | `{ message_retention, session_retention, poll_interval }`; passed to `AgentBuilder::with_cleanup_config` to override the default 24h/30-day/5-min retention windows |
 | **HitlPolicy** | `agentverse-hitl` | Declares which tools/skills/phases require approval: `global_tool_blocklist`, `skill_tool_gates`, `skill_phase_gates`, `skill_checkpoints` |
 | **ApprovalQueue** | `agentverse-hitl` | Trait for approval storage/resolution: `submit`, `resolve`, `poll`, `sweep_expired`; built-in `InMemoryQueue` and `SqliteQueue` |
-| **AgentOutput** | `agentverse-agent` | `Done(String)` or `Interrupted { approval_id, kind }`; returned by `invoke`/`resume` when a HITL gate fires |
+| **AgentOutput** | `agentverse-agent` | `Done(String)` for a completed turn, `Interrupted { approval_id, kind }` for a pending decision, or `CheckpointResolved { checkpoint_name, payload, narrative }` for a resumed approved skill checkpoint |
 | **StrategyKind** | `agentverse-strategy` | Enum selecting the orchestration loop; `build()` constructs an `Arc<dyn RunStrategy>` |
 | **LlmRunner** | `agentverse` | Renders prompts and calls model providers |
 | **Config** | `agentverse` | Provider settings (model name, API key, base URL) |
@@ -169,110 +169,234 @@ export MODEL_NAME=your-model
 
 ## Creating a Custom Agent
 
-All agents follow the same pattern: construct an `Agent` with a chosen strategy via `agentverse_strategy::build`.
+Build a word-count assistant that can answer a follow-up about the same passage. The model chooses when to call a Rust tool. The tool computes a count, and the session supplies the previous exchange when the user asks a second question. You can build the binary and test the tool before connecting a model.
 
-### Cargo.toml
+### Create the application
 
-```toml
-[dependencies]
-agentverse = { path = "path/to/avs-core" }
-agentverse-agent = { path = "path/to/avs-agent" }
-agentverse-strategy = { path = "path/to/avs-strategy" }
-agentverse-session = { path = "path/to/avs-session" }
-agentverse-logging = { path = "path/to/avs-logging" }
-agentverse-tools = { path = "path/to/avs-tools" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+Start at the root of an AgentVerse checkout with a current stable Rust toolchain. Create a directory for the application and run the remaining commands in that directory.
+
+```sh
+mkdir -p word-counter/src
+cd word-counter
 ```
 
-### Option 1: Console Agent (ReAct)
+Save this as `Cargo.toml`. The paths point to the framework crates in the parent directory. The empty `[workspace]` table gives the application its own Cargo workspace so you can try it inside the checkout.
+
+```toml
+[package]
+name = "word-counter"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+agentverse = { path = "../avs-core" }
+agentverse-agent = { path = "../avs-agent" }
+agentverse-session = { path = "../avs-session" }
+agentverse-strategy = { path = "../avs-strategy" }
+agentverse-tools = { path = "../avs-tools" }
+async-trait = "0.1"
+schemars = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+### Give the model a tool
+
+Save this as `src/word_count.rs`. The tool description tells the model when to call it. The argument type supplies the JSON schema the model sees, and Serde checks incoming arguments before `execute` runs. Define “word” precisely here so the tool, its tests, and the assistant agree about punctuation and whitespace.
 
 ```rust
-use agentverse::{Config, LlmRunner, PromptConfig, PromptRegistry, ProviderConfig};
-use agentverse_agent::Agent;
-use agentverse_logging as avs_logging;
+use agentverse::{Tool, ToolResult};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::json;
+
+pub struct WordCount;
+
+#[derive(Deserialize, JsonSchema)]
+pub struct WordCountArgs {
+    /// The exact passage to count.
+    text: String,
+}
+
+#[async_trait::async_trait]
+impl Tool for WordCount {
+    type Args = WordCountArgs;
+
+    fn name(&self) -> &str {
+        "word_count"
+    }
+
+    fn description(&self) -> &str {
+        "Count whitespace-separated words in a passage. Punctuation stays with the word."
+    }
+
+    async fn execute(&self, args: WordCountArgs) -> ToolResult {
+        Ok(json!({ "words": args.text.split_whitespace().count() }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentverse_tools::ToolRegistry;
+
+    #[tokio::test]
+    async fn counts_words_through_the_registry() {
+        let tools = ToolRegistry::new();
+        tools.register(WordCount);
+        let result = tools.execute("word_count", json!({ "text": "red,   green blue" })).await;
+        assert_eq!(result.unwrap(), json!({ "words": 3 }));
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_text() {
+        let tools = ToolRegistry::new();
+        tools.register(WordCount);
+        let result = tools.execute("word_count", json!({})).await;
+        assert!(matches!(result, Err(agentverse::ToolError::InvalidArgs(_))));
+    }
+}
+```
+
+### Assemble the agent and run two turns
+
+Save this as `src/main.rs`. Build one agent at application startup. The strategy and agent share the same runner, prompt registry, and tool registry through `Arc`. Registering a tool in one registry and handing a different registry to the strategy would leave the strategy without its tool definition.
+
+```rust
+mod word_count;
+
+use agentverse::{Config, LlmRunner, PromptRegistry, ProviderConfig};
+use agentverse_agent::{Agent, AgentOutput};
 use agentverse_session::SqliteSessionMemory;
 use agentverse_strategy::{build, StrategyKind};
-use agentverse_tools::{Calculator, DateTimeTool, ToolOptions, ToolRegistry};
-use std::sync::Arc;
+use agentverse_tools::ToolRegistry;
+use std::{env, error::Error, sync::Arc};
+use word_count::WordCount;
 
 #[tokio::main]
-async fn main() {
-    avs_logging::init();
-
-    let base_url = std::env::var("MODEL_BASE_URL")
-        .unwrap_or_else(|_| "http://localhost:9090/v1".to_string());
-    let api_key = std::env::var("MODEL_API_KEY").unwrap_or_default();
-    let model_name = std::env::var("MODEL_NAME")
-        .unwrap_or_else(|_| "my-model".to_string());
-
+async fn main() -> Result<(), Box<dyn Error>> {
     let runner = Arc::new(LlmRunner::from_config(Config {
-        provider: ProviderConfig::openai(model_name, api_key, Some(base_url)),
+        provider: ProviderConfig::openai(
+            env::var("MODEL_NAME")?,
+            env::var("MODEL_API_KEY").unwrap_or_default(),
+            Some(env::var("MODEL_BASE_URL")?),
+        ),
         max_messages: 100,
         tools: vec![],
         prompts_dir: None,
         system_prompt: None,
-    }).expect("runner"));
+    })?);
 
-    let tools = ToolRegistry::new();  // returns Arc<ToolRegistry>
-    tools.register_with_options(Calculator, ToolOptions { category: Some("math".into()), ..Default::default() });
-    tools.register_with_options(DateTimeTool, ToolOptions { category: Some("utility".into()), ..Default::default() });
+    let tools = ToolRegistry::new();
+    tools.register(WordCount);
 
-    let prompts = Arc::new(PromptRegistry::from_config(&PromptConfig {
-        prompts_dir: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/prompts").to_string()),
-        ..Default::default()
-    }).expect("prompts"));
-
+    let mut prompts = PromptRegistry::new();
+    prompts.add_template("system", "Use word_count for every count. Answer in one sentence.")?;
+    let prompts = Arc::new(prompts);
     let strategy = build(
         StrategyKind::React,
         Arc::clone(&runner),
         Arc::clone(&prompts),
         Arc::clone(&tools),
-        10,
+        6,
     );
+    let sessions = Arc::new(SqliteSessionMemory::new("sqlite::memory:").await?);
+    let agent = Agent::builder(runner, tools, prompts, sessions, strategy).build();
 
-    let session_memory = Arc::new(
-        SqliteSessionMemory::new("sqlite::memory:").await.expect("session memory")
-    );
-
-    // No .with_http_server()/.with_longterm_memory()/.with_skills()/.with_hitl() calls: console-only, no extras
-    let agent = Agent::builder(runner, tools, prompts, session_memory, strategy).build();
-
-    // Stateless invoke (no session history)
-    match agent.invoke_stateless("What is 6 * 7?").await {
-        Ok(answer) => println!("Agent: {}", answer),
-        Err(e) => eprintln!("Error: {}", e),
+    let user = "reader";
+    let session = agent.create_session(user).await?;
+    for question in [
+        "How many words are in the passage 'red green blue'?",
+        "Append 'yellow' to that passage. How many words does it have now?",
+    ] {
+        match agent.invoke(user, session, question).await? {
+            AgentOutput::Done(answer) => println!("{answer}"),
+            other => return Err(format!("Unexpected outcome for this ungated agent: {other:?}").into()),
+        }
     }
+
+    let history = agent.load_messages(user, session).await?;
+    println!("Saved {} messages", history.len());
+    agent.end_session(user, session).await?;
+    Ok(())
 }
 ```
 
-### Option 2: Agent with Session History
+The `system` template sets instructions for every turn. To change the counting rule, update both the Rust tool and its description so the model sees the new contract.
 
-```rust
-// Create a session for a user
-let session_id = agent.create_session("alice").await?;
+ReAct sends the active tool definitions to the provider alongside the conversation. When the model requests `word_count`, the framework dispatches the JSON arguments to the registered Rust tool and sends the result back to the model. A final text response completes the turn. The `6` passed to `build` caps model iterations per ReAct run. A tool call followed by a final answer takes two iterations.
 
-// Invoke with session — history is loaded, persisted, and returned
-let reply = agent.invoke("alice", session_id, "What did I just say?").await?;
+### Test the tool and try the conversation
+
+```sh
+cargo test
 ```
 
-### Option 3: HTTP Agent
+Both tests exercise the same registry dispatch that ReAct uses. They cover a valid count and a malformed request. Neither needs credentials or a running model.
 
-Add `features = ["http"]` to `agentverse-agent` in Cargo.toml and call `.with_http_server()`:
+For the conversation, start or select an OpenAI-compatible endpoint with native tool calling. Substitute the model identifier served by that endpoint. Set `MODEL_API_KEY` in your shell if the endpoint requires authentication.
+
+```sh
+export MODEL_BASE_URL=http://127.0.0.1:9090/v1
+export MODEL_NAME=your-served-model
+cargo run
+```
+
+The first answer should give **3** and the follow-up **4**. The wording depends on the model. After two completed turns the binary prints `Saved 4 messages` because each turn saves the user's input and the final assistant reply. Intermediate tool calls and results are part of the reasoning loop. For an example that checks tool calls and results against a scripted provider, see the [ReAct provider tests](avs-react/tests/react_native_provider_test.rs).
+
+| Symptom | Where to look |
+|---|---|
+| The binary exits before the first answer | Check that both exported variables are set, the URL includes the provider's API base path, and the model name matches the endpoint. |
+| The count is wrong although the tests pass | Inspect whether the provider emitted a native `word_count` call and whether its `text` argument contained just the passage. A model can also answer directly. |
+| A follow-up loses the passage | Reuse the same user and session ID. Each call to `invoke_stateless` starts a fresh conversation. |
+| ReAct reports “Max iterations” | Inspect repeated tool calls and tool errors. The model needs an iteration after receiving the tool result to produce its answer. |
+
+### Adapt it to your application
+
+- **One-shot requests.** Use `let answer = agent.invoke_stateless(question).await?;` for an independent string response. Use the session-aware `invoke` path for follow-ups, skill routing, or approvals.
+- **Conversations across restarts.** Replace `sqlite::memory:` with a file URL such as `sqlite:word-counter.db`. Store the session ID in your application, get the user ID from the authenticated caller, and reuse both on each turn. Call `end_session` when the conversation is finished. See [retention and data deletion](#retention-and-data-deletion).
+- **Task-specific behavior.** Change the `system` template to set the assistant's role, or load a directory of templates with `PromptRegistry::from_config`. To give different sessions their own instructions and tool lists, load a `SkillConfig` and pass it to `with_skills` before `build`. See the [skill system](#using-the-skill-system) and the [hello-agent implementation](examples/hello-agent/src/main.rs).
+- **Human approval.** When enabling gates, handle `AgentOutput::Interrupted` by showing the pending action to a reviewer. Resume the same user and session with the approval ID and the reviewer's decision. A resumed skill checkpoint can return `CheckpointResolved`, which carries the approved payload. See the [approval loop](#the-interrupt--resume-loop) and the [accountant workflow](examples/accountant-workflow/src/main.rs).
+
+### Serve the agent over HTTP
+
+To serve the word counter, update these two dependencies in its manifest. The Tokio `signal` feature enables the Ctrl-C handler.
 
 ```toml
-agentverse-agent = { path = "path/to/avs-agent", features = ["http"] }
+agentverse-agent = { path = "../avs-agent", features = ["http"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 ```
 
 ```rust
-// .with_http_server() spawns an HTTP server as a background task
+// Replace the builder call and the conversation loop at the end of main.
 // reads HOST (default 0.0.0.0) and PORT (default 3000) from env
-let _agent = Agent::builder(runner, tools, prompts, session_memory, strategy)
+let _agent = Agent::builder(runner, tools, prompts, sessions, strategy)
     .with_http_server()
     .build();
 
 // Keep the process alive
-tokio::signal::ctrl_c().await.unwrap();
+tokio::signal::ctrl_c().await?;
+Ok(())
 ```
+
+With the model environment from the walkthrough set, start the service locally.
+
+```sh
+HOST=127.0.0.1 PORT=3000 cargo run
+```
+
+From a second terminal, try a single turn. If you set `API_KEY` on the server, include a matching bearer token in the request.
+
+```sh
+curl -sS http://127.0.0.1:3000/v1/invoke \
+  -H 'Content-Type: application/json' \
+  -d '{"user_id":"reader","message":"Count the words in red green blue."}'
+```
+
+The JSON response contains `message` and `user_id`. For a multi-turn HTTP client, create a session first and post subsequent messages to its session URL. See the [session routes](README.md#session-routes).
 
 Binding a non-loopback `HOST` without `API_KEY` now aborts startup unless `ALLOW_INSECURE=true`.
 
@@ -284,19 +408,21 @@ routes distinct from the native `/invoke` and session APIs. See
 [`wiki/http-sidecar.md`](wiki/http-sidecar.md) and the sibling Aether
 [`llm-planner` example](../aether/examples/llm-planner).
 
-### Option 4: Anthropic Claude
+### Use Anthropic Claude
+
+Replace the runner configuration in `main` with the following. Set `MODEL_NAME` to a Claude model available to your account and supply its provider key through the environment.
 
 ```rust
 let runner = Arc::new(LlmRunner::from_config(Config {
     provider: ProviderConfig::anthropic(
-        "claude-sonnet-4-6",
-        std::env::var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY"),
+        env::var("MODEL_NAME")?,
+        env::var("ANTHROPIC_API_KEY")?,
     ),
     max_messages: 50,
     tools: vec![],
     prompts_dir: None,
     system_prompt: None,
-}).expect("runner"));
+})?);
 ```
 
 ### Choosing a Strategy
@@ -488,31 +614,18 @@ Tool names must match the `name()` return value of the tool struct exactly (e.g.
 | `ApprovalDecision` | `agentverse-hitl` | `Approved`, `Rejected { reason }`, `Modified { new_args }` |
 | `ApprovalRequest` / `ApprovalStatus` | `agentverse-hitl` | Queue entry and its lifecycle state (`Pending`, `Resolved(decision)`, `Expired`) |
 | `RequestCheckpointTool` | `agentverse-hitl` | Tool named `request_checkpoint`; register it whenever any loaded skill declares `checkpoints` |
-| `AgentOutput` | `agentverse-agent` | `Done(String)` or `Interrupted { approval_id, kind }` — returned by `invoke` and `resume` |
+| `AgentOutput` | `agentverse-agent` | `Done`, `Interrupted`, or `CheckpointResolved`, returned by `invoke` and `resume` |
 | `PhaseAdvanceResult` | `agentverse-agent` | `Advanced(PhaseTransition)` or `Pending { approval_id }` — returned by `advance_phase` |
 | `HitlSweepWorker` | `agentverse-agent` | Auto-spawned by `Agent::builder(...).build()` when `.with_hitl(...)` was called; polls `queue.sweep_expired()` every 60s (`HitlSweepConfig::default()`) to reject stale pending approvals |
 
 ### Deriving a Policy from Loaded Skills
 
-The policy is usually built directly from what the loaded `SKILL.md` files declare, rather than hand-written:
+The builder derives a policy from trusted system skills when they declare gates and supplies an in-memory queue. To select the queue yourself, derive the same policy before passing the skills into the builder.
 
 ```rust
-let policy = {
-    let reg = skills.registry.read().await;
-    let mut policy = HitlPolicy::new();
-    for skill in reg.eligible(&SkillMode::Open) {
-        if skill.phase_gate {
-            policy.skill_phase_gates.insert(skill.id.clone());
-        }
-        if !skill.hitl_tools.is_empty() {
-            policy.skill_tool_gates.insert(skill.id.clone(), skill.hitl_tools.iter().cloned().collect());
-        }
-        if !skill.checkpoints.is_empty() {
-            policy.skill_checkpoints.insert(skill.id.clone(), skill.checkpoints.clone());
-        }
-    }
-    policy
-};
+use agentverse_hitl::HitlPolicy;
+
+let policy = HitlPolicy::from_system_skills(skills.trusted_system_skills());
 ```
 
 ### Wiring into `Agent::builder`
@@ -526,7 +639,7 @@ tools.register(RequestCheckpointTool); // required if any skill declares `checkp
 let queue = Arc::new(InMemoryQueue::new());
 let hitl = HitlConfig {
     policy,
-    queue: Arc::clone(&queue) as Arc<dyn agentverse_hitl::ApprovalQueue>,
+    queue,
 };
 
 let agent = Agent::builder(runner, tools, prompts, session_memory, strategy)
@@ -537,27 +650,28 @@ let agent = Agent::builder(runner, tools, prompts, session_memory, strategy)
 
 ### The Interrupt / Resume Loop
 
-`invoke` and `resume` both return `Result<AgentOutput, AgentError>`. A tool-approval or skill-checkpoint gate surfaces as `AgentOutput::Interrupted`:
+`invoke` and `resume` both return `Result<AgentOutput, AgentError>`. For a tool or checkpoint gate, keep the pending ID and action together until a reviewer responds. In this example, `review` is an application callback that displays the interrupt and returns the human's `ApprovalDecision`.
 
 ```rust
 use agentverse_agent::AgentOutput;
-use agentverse_hitl::ApprovalDecision;
 
-match agent.invoke("user", session_id, input).await? {
-    AgentOutput::Done(text) => { /* final answer for this turn */ }
-    AgentOutput::Interrupted { approval_id, kind } => {
-        // Show `kind` to a human (ToolApproval / SkillCheckpoint), collect a decision,
-        // then resume the same session with it:
-        let decision = ApprovalDecision::Approved; // or Rejected { reason } / Modified { new_args }
-        match agent.resume("user", session_id, approval_id, decision).await? {
-            AgentOutput::Done(text) => { /* ... */ }
-            AgentOutput::Interrupted { .. } => { /* another gate fired — loop again */ }
+let mut outcome = agent.invoke("user", session_id, input).await?;
+let text = loop {
+    match outcome {
+        AgentOutput::Done(answer) => break answer,
+        AgentOutput::CheckpointResolved { payload, narrative, .. } => {
+            println!("Approved checkpoint data: {payload}");
+            break narrative;
+        }
+        AgentOutput::Interrupted { approval_id, kind } => {
+            let decision = review(&kind).await?;
+            outcome = agent.resume("user", session_id, approval_id, decision).await?;
         }
     }
-}
+};
 ```
 
-Phase gates don't go through `AgentOutput::Interrupted` — they surface from `advance_phase`, which runs after a skill produces its final `Done` output:
+For a staged skill, pass the completed output to `advance_phase` to check for a requested transition.
 
 ```rust
 match agent.advance_phase("user", session_id, &text).await? {
@@ -566,8 +680,8 @@ match agent.advance_phase("user", session_id, &text).await? {
     }
     Some(PhaseAdvanceResult::Pending { approval_id }) => {
         // Phase-gated: show the deliverable for review, then resume with the decision.
-        // Approving does not itself advance the phase — resume() only resolves the
-        // interrupt. Re-invoke with the deliverable as input once approved.
+        // An approved resume applies the next skill. Invoke the same session
+        // with the saved deliverable to run that phase.
     }
     None => { /* terminal output — no NEXT_SKILL directive */ }
 }
