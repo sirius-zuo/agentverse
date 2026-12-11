@@ -7,9 +7,9 @@ edition.workspace = true
 [dependencies]
 agentverse = { path = "../avs-core" }
 agentverse-memory = { path = "../avs-memory" }
-lancedb = "0.27"
-arrow-array = "57"
-arrow-schema = "57"
+lancedb = "0.29"
+arrow-array = "58"
+arrow-schema = "58"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

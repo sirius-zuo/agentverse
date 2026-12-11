@@ -2,9 +2,10 @@
 [advisories]
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
-# Pre-existing advisories in transitive deps that cannot be fixed immediately.
+# Advisories that cannot be fixed immediately.
 # Each entry documents why and what would be needed to resolve it.
 ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Chrono is unmaintained and remains required by SQLx, Arrow, and workspace timestamp types" },
     # unmaintained transitive deps — no direct fix available
     { id = "RUSTSEC-2025-0052", reason = "async-std discontinued; transitive dep via lancedb" },
     { id = "RUSTSEC-2025-0057", reason = "fxhash unmaintained; transitive dep" },
